@@ -20,6 +20,8 @@ const messageSchema = new mongoose.Schema(
     sources: { type: [String], default: [] },
     standaloneQuery: { type: String, default: "" },
     retrievedChunkIds: { type: [String], default: [] },
+    // Admin "add product" chat flow: fields collected so far + the field asked next.
+    productDraft: { type: mongoose.Schema.Types.Mixed, default: undefined },
   },
   { timestamps: true }
 );

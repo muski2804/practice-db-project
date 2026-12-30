@@ -28,7 +28,7 @@ function isClothingCategory(category = "") {
   const normalized = String(category || "").trim().toLowerCase();
   if (!normalized) return false;
   if (SIZE_REQUIRED_CATEGORIES.has(normalized)) return true;
-  return /(cloth|apparel|shirt|jacket|hoodie|dress|wear|top|bottom)/i.test(
+  return /(cloth|apparel|shirt|jacket|hoodie|dress|wear|top|bottom|coat|blazer|trouser|pant|skirt|sweater|knit)/i.test(
     normalized
   );
 }
@@ -64,12 +64,14 @@ const productSchema = new mongoose.Schema(
   { timestamps: true, collection: "products" }
 );
 
-productSchema.pre("validate", function normalizeSizesByCategory(next) {
+// Mongoose 9 no longer passes `next` to pre middleware: calling next() threw
+// "next is not a function" and made every Product.create() fail.
+productSchema.pre("validate", function normalizeSizesByCategory() {
   const clothing = isClothingCategory(this.category);
 
   if (!clothing) {
     this.sizes = [];
-    return next();
+    return;
   }
 
   const incoming = Array.isArray(this.sizes) ? this.sizes : [];
@@ -77,8 +79,7 @@ productSchema.pre("validate", function normalizeSizesByCategory(next) {
     .map((s) => String(s || "").trim())
     .filter((s) => CLOTHING_SIZES.includes(s));
 
-  this.sizes = cleaned.length > 0 ? [...new Set(cleaned)] : CLOTHING_SIZES;
-  return next();
+  this.sizes = cleaned.length > 0 ? [...new Set(cleaned)] : [...CLOTHING_SIZES];
 });
 
 module.exports =

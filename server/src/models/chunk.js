@@ -1,14 +1,18 @@
 const mongoose = require("mongoose");
 
-const EMBEDDING_DIM = Number(process.env.EMBEDDING_DIM || 768);
-
+// One document is split into several chunks, so docId is NOT unique on its own.
+// (docId, chunkIndex) identifies a chunk.
 const chunkSchema = new mongoose.Schema(
   {
     docId: {
       type: String,
       required: true,
-      unique: true,
       index: true,
+    },
+
+    chunkIndex: {
+      type: Number,
+      default: 0,
     },
 
     source: {
@@ -32,21 +36,18 @@ const chunkSchema = new mongoose.Schema(
       default: {},
     },
 
+    // Empty while embeddings are unavailable (quota / no key); keyword search
+    // still works then. The length depends on the embedding model, so it is not
+    // pinned here: vectors of a different length simply score 0 at query time.
     embedding: {
       type: [Number],
       default: [],
-      validate: {
-        validator: function (value) {
-          if (!Array.isArray(value)) return false;
-          // Allow empty arrays during lexical/keyword-only RAG warm-up or ingestion
-          return value.length === 0 || value.length === EMBEDDING_DIM;
-        },
-        message: `Embedding must be empty or contain exactly ${EMBEDDING_DIM} numbers.`,
-      },
     },
   },
   { timestamps: true }
 );
+
+chunkSchema.index({ docId: 1, chunkIndex: 1 }, { unique: true });
 
 module.exports =
   mongoose.models.Chunk ||

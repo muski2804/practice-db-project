@@ -6,7 +6,8 @@ const cors = require('cors');
 
 const connectDB = require('./config/db');
 const Product = require('./models/productModel');
-const { syncProductToRag } = require('./services/productRagService');
+const Chunk = require('./models/chunk');
+const { syncProductToRag, isProductIndexFresh } = require('./services/productRagService');
 
 function loadMiddleware(modulePath, label, { optional = false } = {}) {
   try {
@@ -119,15 +120,34 @@ const warmUpProductRagIndex = async () => {
   }
 
   try {
+    // Older versions declared chunks.docId as unique, which breaks documents
+    // that split into several chunks. syncIndexes drops that stale index.
+    await Chunk.syncIndexes();
+  } catch (error) {
+    console.error('RAG chunk index sync failed:', error.message);
+  }
+
+  try {
     const products = await Product.find({
       isDeleted: { $ne: true },
     }).lean();
 
+    let synced = 0;
     for (const product of products) {
-      await syncProductToRag(product);
+      // Skip products whose chunks are already up to date so a restart does
+      // not re-embed the whole catalog and burn the embedding quota.
+      if (await isProductIndexFresh(product)) continue;
+      try {
+        await syncProductToRag(product);
+        synced += 1;
+      } catch (error) {
+        console.error(`RAG sync failed for product ${product._id}:`, error.message);
+      }
     }
 
-    console.log(`RAG index synced ${products.length} active product(s)`);
+    console.log(
+      `RAG index: ${synced} product(s) re-indexed, ${products.length - synced} already up to date`
+    );
   } catch (error) {
     console.error('RAG startup warm-up skipped/failed:', error.message);
   }

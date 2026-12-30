@@ -53,6 +53,11 @@ async function seedWithMulter() {
       form.append("name", item.name);
       form.append("price", String(item.price));
       form.append("category", item.category);
+      // createProduct requires a description.
+      form.append(
+        "description",
+        item.description || `${item.name} from the NovaChic ${item.category} collection.`
+      );
       form.append("stock", String(item.stock));
       form.append("image", fs.createReadStream(filePath), {
         filename: item.file,

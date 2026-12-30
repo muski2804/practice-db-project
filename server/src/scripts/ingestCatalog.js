@@ -1,66 +1,49 @@
+// Re-index every active product into the RAG chunk collection.
+// Usage (from server/): npm run ingest
+require("dotenv").config();
+
 const mongoose = require("mongoose");
 const Chunk = require("../models/chunk");
-const { chunkWithOverlap } = require("../services/ragChunker");
-const { embedFn } = require("../services/aiClients");
-
-let Product = null;
-try {
-  Product = require("../models/productModel");
-} catch (_) {
-  Product = require("../models/Product");
-}
+const Product = require("../models/productModel");
+const { syncProductToRag } = require("../services/productRagService");
 
 async function run() {
+  if (!process.env.MONGO_URI) {
+    throw new Error("MONGO_URI is missing from the .env file");
+  }
+
   await mongoose.connect(process.env.MONGO_URI);
+  await Chunk.syncIndexes();
+
   const products = await Product.find({ isDeleted: { $ne: true } }).lean();
+  let withVectors = 0;
 
   for (const p of products) {
-    const text = [
-      p.name,
-      p.category ? `Category: ${p.category}` : "",
-      `Price: ${p.price ?? 0}`,
-      `Stock: ${p.stock ?? 0}`,
-      p.color ? `Color: ${p.color}` : "",
-      p.material || p.fabric ? `Material: ${p.material || p.fabric}` : "",
-      p.description || "",
-    ]
-      .filter(Boolean)
-      .join(" | ");
-
-    const parts = chunkWithOverlap(text, { chunkSize: 500, overlap: 75 });
-    const docId = String(p._id);
-    const source = `product:${p.name}`;
-    const namespace = String(p.category || "catalog").toLowerCase();
-
-    for (let i = 0; i < parts.length; i++) {
-      let embedding = [];
-      try {
-        embedding = await embedFn(parts[i]);
-      } catch (_) {}
-
-      await Chunk.updateOne(
-        { docId, chunkIndex: i },
-        {
-          $set: {
-            docId,
-            chunkIndex: i,
-            source,
-            namespace,
-            text: parts[i],
-            embedding,
-            metadata: { category: p.category || "Fashion", stock: p.stock ?? 0 },
-          },
-        },
-        { upsert: true }
-      );
+    const chunks = await syncProductToRag(p);
+    if (Array.isArray(chunks) && chunks.some((c) => c.embedding?.length)) {
+      withVectors += 1;
     }
   }
 
+  // Remove chunks of products that no longer exist or were soft-deleted, plus
+  // legacy chunks an older version of this script stored under the bare id.
+  const activeDocIds = products.map((p) => `product_${p._id}`);
+  const removed = await Chunk.deleteMany({
+    $or: [
+      { docId: { $regex: /^product_/, $nin: activeDocIds } },
+      { docId: { $regex: /^[a-f0-9]{24}$/ } },
+    ],
+  });
+
   await mongoose.disconnect();
-  console.log(`Ingested ${products.length} products.`);
+  console.log(
+    `Ingested ${products.length} products (${withVectors} with embeddings, ` +
+      `${products.length - withVectors} keyword-only). Removed ${removed.deletedCount} stale chunk(s).`
+  );
 }
 
-run().catch((err) => {
+run().catch(async (err) => {
   console.error(err);
+  await mongoose.disconnect().catch(() => {});
   process.exit(1);
 });

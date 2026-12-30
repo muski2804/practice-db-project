@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const Message = require("../models/message");
+const { fuseWithRRF, buildProductGraphContext, chunkWithOverlap } = require("./ragChunker");
 
 function tryRequire(path) {
   try {
@@ -31,55 +32,14 @@ const isClothingCategory =
           String(category || "")
         );
 
-function chunkWithOverlap(text = "", { chunkSize = 500, overlap = 75 } = {}) {
-  const clean = String(text || "").replace(/\s+/g, " ").trim();
-  if (!clean) return [];
-  const step = Math.max(1, chunkSize - overlap);
-  const chunks = [];
-  for (let i = 0; i < clean.length; i += step) {
-    const part = clean.slice(i, i + chunkSize).trim();
-    if (part) chunks.push(part);
-    if (i + chunkSize >= clean.length) break;
-  }
-  return chunks;
-}
+const productRagService = tryRequire("./productRagService") || {};
 
-function fuseWithRRF(denseList = [], sparseList = [], k = 60, limit = 8) {
-  const scores = new Map();
-  const items = new Map();
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
 
-  const addList = (list = []) => {
-    list.forEach((item, idx) => {
-      if (!item || typeof item !== "object") return;
-      const key = String(item._id || item.docId || item.source || idx);
-      items.set(key, item);
-      scores.set(key, (scores.get(key) || 0) + 1 / (k + idx + 1));
-    });
-  };
-
-  addList(denseList);
-  addList(sparseList);
-
-  return [...scores.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, limit)
-    .map(([key, rrfScore]) => ({ ...items.get(key), rrfScore }));
-}
-
-function buildProductGraphContext(products = []) {
-  if (!Array.isArray(products) || !products.length) return "";
-  return products
-    .slice(0, 8)
-    .map((p) => {
-      const edges = [
-        p.category ? `CATEGORY:${p.category}` : "",
-        p.color ? `COLOR:${p.color}` : "",
-        p.material || p.fabric ? `MATERIAL:${p.material || p.fabric}` : "",
-        `STOCK:${p.stock ?? 0}`,
-      ].filter(Boolean);
-      return `(${p.name || p.source}) -[${edges.join(", ")}]->`;
-    })
-    .join("\n");
+function escapeRegex(value = "") {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function buildHistoryFilter({ sessionId, userId, isAdmin, roleScope }) {
@@ -114,24 +74,24 @@ function normalizeLlmOutput(rawReply) {
   ).trim();
 }
 
-async function invokeLlm(llmFn, { systemPrompt, historyMessages, fullPrompt }) {
+async function invokeLlm(llmFn, { systemPrompt, messages, matches }) {
   if (typeof llmFn !== "function") {
     throw new Error("llmFn is not configured in ragController/aiClients.");
   }
 
+  const lastUser = [...messages].reverse().find((m) => m.role === "user");
   try {
     const res = await llmFn({
-      prompt: fullPrompt,
       system: systemPrompt,
-      messages: historyMessages,
+      messages,
+      prompt: lastUser?.content || "",
+      rawQuery: lastUser?.content || "",
+      matches,
     });
     const text = normalizeLlmOutput(res);
     if (text) return text;
   } catch (err) {
-    const fallbackRes = await llmFn({ prompt: fullPrompt });
-    const text = normalizeLlmOutput(fallbackRes);
-    if (text) return text;
-    throw err;
+    console.error("[ragChat] LLM call failed:", err?.message || err);
   }
 
   return "I couldn't generate a response right now. Please try again.";
@@ -143,184 +103,179 @@ function isOrderPlacementPrompt(text = "") {
   );
 }
 
-function parseNumberToken(text = "") {
-  const m = String(text || "")
-    .trim()
-    .match(/^\$?\s*(\d+(?:\.\d{1,2})?)\s*\$?$/);
-  return m ? Number(m[1]) : NaN;
+async function saveTurn(baseDoc, now, prompt, assistant) {
+  return Message.insertMany([
+    {
+      ...baseDoc,
+      role: "user",
+      content: prompt,
+      createdAt: new Date(now),
+      updatedAt: new Date(now),
+    },
+    {
+      ...baseDoc,
+      role: "assistant",
+      content: assistant.content,
+      sources: assistant.sources || [],
+      ...(assistant.productDraft ? { productDraft: assistant.productDraft } : {}),
+      createdAt: new Date(now + 1),
+      updatedAt: new Date(now + 1),
+    },
+  ]);
 }
 
-function detectAskedFields(assistantText = "") {
-  const t = String(assistantText || "");
-  return {
-    name: /\b(product\s*name|title|name)\b/i.test(t),
-    price: /\b(price|cost)\b/i.test(t),
-    category: /\bcategory\b/i.test(t),
-    description: /\b(description|desc)\b/i.test(t),
-    stock: /\b(stock(?:\s*quantity)?|inventory|qty|quantity|units)\b/i.test(t),
-  };
+// ---------------------------------------------------------------------------
+// Admin: add a product from chat
+//
+// The draft being filled is stored on the assistant message that asked for the
+// next field (Message.productDraft). Each turn reads it from the latest
+// assistant message only, so values never leak in from older conversations or
+// from a product that was already created earlier in the same chat.
+// ---------------------------------------------------------------------------
+
+const FLOW_SOURCE = "tool:product_flow";
+const CREATED_SOURCE = "tool:create_product";
+const ENDED_SOURCE = "tool:product_flow_end";
+
+const FIELD_ORDER = ["name", "price", "category", "description", "stock"];
+const OPTIONAL_FIELDS = new Set(["category", "description"]);
+const FIELD_LABELS = {
+  name: "product name",
+  price: "price",
+  category: "category",
+  description: "description",
+  stock: "stock quantity",
+};
+const FIELD_EXAMPLES = {
+  name: "e.g. Classic Wool Coat",
+  price: "a number, e.g. 190",
+  category: "e.g. Coats, Shirts, Accessories — or say skip",
+  description: "one or two lines — or say skip",
+  stock: "a whole number, e.g. 10",
+};
+
+// "name: X", "Price = 190", "Stock - 10", "price 25", "stock 5" … the value
+// runs until the next label. Numeric fields may skip the separator.
+const LABEL_RX =
+  /(?:^|[\s|,;])(?:(product\s*name|name|title|category|description|desc)(?:\s*[:=]\s*|\s+-\s+)|(price|cost|stock\s*quantity|stock|qty|quantity)(?:\s*[:=]\s*|\s+-\s+|\s+(?=(?:\$|rs\.?\s*)?\d)))/gi;
+const LABEL_TO_FIELD = {
+  "product name": "name",
+  name: "name",
+  title: "name",
+  price: "price",
+  cost: "price",
+  category: "category",
+  description: "description",
+  desc: "description",
+  "stock quantity": "stock",
+  stock: "stock",
+  qty: "stock",
+  quantity: "stock",
+};
+
+const START_INTENT_RX =
+  /\b(add|create|insert|list|upload|new)\s+(?:a\s+|an\s+|new\s+|the\s+|this\s+|one\s+|another\s+)*product\b/i;
+
+function isProductCreationPrompt(text = "") {
+  return START_INTENT_RX.test(String(text || ""));
 }
 
-function extractProductDraftFromHistory(messages = [], latestPrompt = "") {
-  const allTurns = [
-    ...messages.map((m) => ({
-      role: m.role === "assistant" ? "assistant" : "user",
-      content: String(m.content || ""),
-    })),
-    { role: "user", content: String(latestPrompt || "") },
-  ];
+function cleanValue(value = "") {
+  return String(value || "")
+    .replace(/^[\s"'`*]+|[\s"'`*|,;.]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
-  const combined = allTurns
-    .map((m) => `${m.role}: ${m.content}`)
-    .join("\n");
-
-  // 1. One-line explicit command: "Add product: Name | Price: 190 | Category: Coats | Description: ... | Stock: 10"
-  const pipeMatch = String(latestPrompt || "").match(
-    /(?:add|create)\s+(?:a\s+|this\s+)?product\s*[:=-]\s*([^|]+)(?:\|(.*))?/i
-  );
-
-  let name = "";
-  let price = NaN;
-  let category = "";
-  let description = "";
-  let stock = NaN;
-
-  if (pipeMatch) {
-    name = (pipeMatch[1] || "").trim();
-    const rest = pipeMatch[2] || "";
-    const p = rest.match(/(?:price|cost)\s*[:=-]\s*\$?\s*(\d+(?:\.\d{1,2})?)/i);
-    const c = rest.match(/category\s*[:=-]\s*([^|]+)/i);
-    const d = rest.match(/(?:description|desc)\s*[:=-]\s*([^|]+)/i);
-    const s = rest.match(/(?:stock(?:\s*quantity)?|qty|quantity)\s*[:=-]\s*(\d+)/i);
-    if (p) price = Number(p[1]);
-    if (c) category = c[1].trim();
-    if (d) description = d[1].trim();
-    if (s) stock = Number(s[1]);
+function extractLabeledFields(text = "") {
+  const src = String(text || "");
+  const found = {};
+  const labels = [];
+  LABEL_RX.lastIndex = 0;
+  let m;
+  while ((m = LABEL_RX.exec(src))) {
+    labels.push({
+      field: LABEL_TO_FIELD[(m[1] || m[2]).toLowerCase().replace(/\s+/g, " ")],
+      labelStart: m.index,
+      valueStart: m.index + m[0].length,
+    });
   }
 
-  // 2. Labeled fields anywhere in history or latest prompt
-  if (!name) {
-    const m =
-      combined.match(
-        /(?:^|\n)\s*[-*]?\s*(?:product\s*name|title|name)\s*[:=-]\s*([^\n|]+)/i
-      ) ||
-      combined.match(
-        /(?:add|create)\s+(?:a\s+)?product\s+(?:called\s+|named\s+)?["']?([^"\n|]+)["']?/i
+  labels.forEach((l, i) => {
+    const end = i + 1 < labels.length ? labels[i + 1].labelStart : src.length;
+    const value = cleanValue(src.slice(l.valueStart, end));
+    if (l.field && value && found[l.field] === undefined) found[l.field] = value;
+  });
+
+  // "Add product: Blue Coat | Price: 190" / "add a product called Blue Coat"
+  if (found.name === undefined) {
+    const header = src.match(
+      /\b(?:add|create|insert|list|new)\s+(?:a\s+|an\s+|new\s+|the\s+|this\s+)*product\s*(?:[:=]|\s-\s|\s+(?:called|named|titled)\s+)\s*/i
+    );
+    if (header) {
+      const start = header.index + header[0].length;
+      const nextLabel = labels.find((l) => l.labelStart >= start);
+      const end = Math.min(
+        nextLabel ? nextLabel.labelStart : src.length,
+        ...["|", "\n"].map((sep) => {
+          const idx = src.indexOf(sep, start);
+          return idx === -1 ? src.length : idx;
+        })
       );
-    if (m) name = m[1].trim();
-  }
-
-  if (!Number.isFinite(price)) {
-    const m = combined.match(
-      /(?:price|cost)\s*[:=-]\s*\$?\s*(\d+(?:\.\d{1,2})?)/i
-    );
-    if (m) price = Number(m[1]);
-  }
-
-  if (!category) {
-    const m = combined.match(
-      /(?:^|\n)\s*[-*]?\s*category\s*[:=-]\s*([^\n|]+)/i
-    );
-    if (m) category = m[1].trim();
-  }
-
-  if (!description) {
-    const m = combined.match(
-      /(?:^|\n)\s*[-*]?\s*(?:description|desc)\s*[:=-]\s*([^\n|]+)/i
-    );
-    if (m) description = m[1].trim();
-  }
-
-  if (!Number.isFinite(stock)) {
-    const m = combined.match(
-      /(?:stock(?:\s+quantity)?|qty|quantity)\s*[:=-]\s*(\d+)/i
-    );
-    if (m) stock = Number(m[1]);
-  }
-
-  // 3. Multi-turn slot filling: walk turns in order so separate answers stick
-  let pendingAsked = {
-    name: false,
-    price: false,
-    category: false,
-    description: false,
-    stock: false,
-  };
-
-  for (const turn of allTurns) {
-    if (turn.role === "assistant") {
-      pendingAsked = detectAskedFields(turn.content);
-      continue;
-    }
-
-    const txt = turn.content.trim();
-    if (!txt) continue;
-
-    // Ignore explicit save/confirm words
-    if (/^(save|save it|confirm|add|add it|publish|yes|ok|okay|live|no)$/i.test(txt)) {
-      continue;
-    }
-
-    const num = parseNumberToken(txt);
-
-    if (pendingAsked.price && !pendingAsked.stock && Number.isFinite(num) && !Number.isFinite(price)) {
-      price = num;
-    } else if (pendingAsked.stock && !pendingAsked.price && Number.isFinite(num) && !Number.isFinite(stock)) {
-      stock = num;
-    } else if (pendingAsked.price && pendingAsked.stock && Number.isFinite(num)) {
-      // If both were asked together, prefer price first unless price is already set
-      if (!Number.isFinite(price)) price = num;
-      else if (!Number.isFinite(stock)) stock = num;
-    } else if (pendingAsked.category && !category && !Number.isFinite(num)) {
-      category = txt;
-    } else if (pendingAsked.description && !description && !Number.isFinite(num)) {
-      description = txt;
-    } else if (pendingAsked.name && !name && !Number.isFinite(num)) {
-      name = txt;
+      const value = cleanValue(src.slice(start, end));
+      if (value) found.name = value;
     }
   }
 
-  category = category || "Fashion";
-  description = description || (name ? `${name} in ${category}.` : "");
-
-  const isComplete = Boolean(
-    name &&
-      Number.isFinite(price) &&
-      price >= 0 &&
-      Number.isFinite(stock) &&
-      stock >= 0
-  );
-
-  return {
-    isComplete,
-    isOneLineCommand: Boolean(pipeMatch),
-    name,
-    price,
-    category,
-    description,
-    stock,
-  };
+  return found;
 }
 
-function isProductCreationIntent(messages = [], latestPrompt = "", draft) {
-  if (draft?.isOneLineCommand) return true;
+function parseAmount(value, { integer = false } = {}) {
+  const m = String(value ?? "").replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
+  if (!m) return NaN;
+  const n = Number(m[0]);
+  if (!Number.isFinite(n) || n < 0) return NaN;
+  if (integer && !Number.isInteger(n)) return NaN;
+  return n;
+}
 
-  const combined = [
-    ...messages.map((m) => `${m.role}: ${m.content || ""}`),
-    `user: ${latestPrompt}`,
-  ].join("\n");
+function applyField(draft, field, rawValue, errors) {
+  const value = cleanValue(rawValue);
+  if (field === "price") {
+    const n = parseAmount(value);
+    if (Number.isFinite(n)) draft.price = Math.round(n * 100) / 100;
+    else errors.push(`"${value}" is not a valid price — use a number like 190.`);
+    return;
+  }
+  if (field === "stock") {
+    const n = parseAmount(value, { integer: true });
+    if (Number.isFinite(n)) draft.stock = n;
+    else errors.push(`"${value}" is not a valid stock quantity — use a whole number like 10.`);
+    return;
+  }
+  if (OPTIONAL_FIELDS.has(field) && /^(skip|none|no|n\/a|-)$/i.test(value)) {
+    draft.skipped = [...new Set([...(draft.skipped || []), field])];
+    return;
+  }
+  if (value) draft[field] = value;
+}
 
-  const explicitSave =
-    /\b(save\s*(it|product)?|confirm\s*(add|save)?|publish\s*(product)?|add\s*(it|product)\s*now)\b/i.test(
-      latestPrompt
-    );
+function isFieldResolved(draft, field) {
+  if (field === "price" || field === "stock") return Number.isFinite(draft[field]);
+  if (OPTIONAL_FIELDS.has(field)) {
+    return Boolean(draft[field]) || (draft.skipped || []).includes(field);
+  }
+  return Boolean(draft[field]);
+}
 
-  const hasAddFlow =
-    /\b(add|create|list|save)\s+(a\s+|this\s+|the\s+)?product\b|\bstock\s*quantity\b|\bentry is complete\b/i.test(
-      combined
-    );
-
-  return Boolean(draft?.isComplete && (explicitSave || hasAddFlow));
+function describeDraft(draft) {
+  const lines = [];
+  if (draft.name) lines.push(`- Product Name: ${draft.name}`);
+  if (Number.isFinite(draft.price)) lines.push(`- Price: $${draft.price}`);
+  if (draft.category) lines.push(`- Category: ${draft.category}`);
+  if (draft.description) lines.push(`- Description: ${draft.description}`);
+  if (Number.isFinite(draft.stock)) lines.push(`- Stock Quantity: ${draft.stock}`);
+  return lines.join("\n");
 }
 
 async function createProductFromDraft(draft) {
@@ -328,41 +283,215 @@ async function createProductFromDraft(draft) {
     throw new Error("Product model could not be loaded.");
   }
 
-  const escapedName = String(draft.name || "").replace(
-    /[.*+?^${}()|[\]\\]/g,
-    "\\$&"
-  );
+  const category = draft.category || "Fashion";
+  const description = draft.description || `${draft.name} in ${category}.`;
 
-  let doc = await Product.findOne({
-    name: new RegExp(`^${escapedName}$`, "i"),
+  const existing = await Product.findOne({
+    name: new RegExp(`^${escapeRegex(draft.name)}$`, "i"),
     isDeleted: { $ne: true },
-  });
+  }).lean();
 
-  if (!doc) {
-    doc = await Product.create({
-      name: draft.name,
-      price: draft.price,
-      description: draft.description,
-      stock: draft.stock,
-      category: draft.category,
-      sizes: isClothingCategory(draft.category) ? CLOTHING_SIZES : [],
-      images: [],
-      isDeleted: false,
-    });
+  if (existing) {
+    return { created: false, product: existing };
   }
 
-  const id = String(doc._id);
-  const actionUrl = `/admin/inventory?productId=${encodeURIComponent(id)}&view=details`;
+  const doc = await Product.create({
+    name: draft.name,
+    price: draft.price,
+    description,
+    stock: draft.stock,
+    category,
+    sizes: isClothingCategory(category) ? [...CLOTHING_SIZES] : [],
+    images: [],
+    isDeleted: false,
+  });
 
+  if (typeof productRagService.syncProductToRag === "function") {
+    try {
+      await productRagService.syncProductToRag(doc.toObject());
+    } catch (err) {
+      console.error("[ragChat] RAG sync failed for chat-created product:", err.message);
+    }
+  }
+
+  return { created: true, product: doc.toObject() };
+}
+
+function toProductChip(p, isAdmin) {
+  const id = String(p._id);
   return {
     _id: id,
-    name: doc.name,
-    category: doc.category,
-    price: doc.price,
-    stock: doc.stock,
-    actionUrl,
+    name: p.name,
+    category: p.category,
+    price: p.price,
+    stock: p.stock,
+    actionUrl: isAdmin
+      ? `/admin/inventory?productId=${encodeURIComponent(id)}&view=details`
+      : `/product/${encodeURIComponent(id)}`,
   };
 }
+
+/**
+ * Returns null when this turn has nothing to do with adding a product.
+ * Otherwise returns { content, sources, productDraft?, products, createdProduct? }.
+ */
+async function runAdminProductFlow({ prompt, priorMessages }) {
+  const lastAssistant = [...priorMessages].reverse().find((m) => m.role === "assistant");
+  const activeDraft =
+    lastAssistant &&
+    Array.isArray(lastAssistant.sources) &&
+    lastAssistant.sources.includes(FLOW_SOURCE) &&
+    lastAssistant.productDraft &&
+    typeof lastAssistant.productDraft === "object"
+      ? lastAssistant.productDraft
+      : null;
+
+  const startsNew = isProductCreationPrompt(prompt);
+  if (!activeDraft && !startsNew) return null;
+
+  if (activeDraft && /^\s*(cancel|stop|abort|exit|never\s*mind)\b/i.test(prompt)) {
+    return {
+      content: "Okay, I cancelled adding that product. Nothing was saved.",
+      sources: [ENDED_SOURCE],
+      products: [],
+    };
+  }
+
+  // An explicit "add product …" always starts a fresh draft.
+  const draft = startsNew
+    ? { skipped: [] }
+    : { ...activeDraft, skipped: [...(activeDraft.skipped || [])] };
+  const asked = startsNew ? null : activeDraft.asked || null;
+  delete draft.asked;
+
+  const errors = [];
+  const labeled = extractLabeledFields(prompt);
+  const labeledKeys = Object.keys(labeled);
+
+  for (const field of labeledKeys) applyField(draft, field, labeled[field], errors);
+
+  // A bare answer ("190", "Blue Coat", "skip") fills the field we just asked for.
+  if (!labeledKeys.length && asked && !startsNew) {
+    applyField(draft, asked, prompt, errors);
+  }
+
+  if (!Product) {
+    return {
+      content: "Product model could not be loaded on the server, so the product cannot be saved.",
+      sources: [ENDED_SOURCE],
+      products: [],
+    };
+  }
+
+  const requiredDone = ["name", "price", "stock"].every((f) => isFieldResolved(draft, f));
+  // A one-message command with name, price and stock is saved straight away
+  // (category/description get defaults). Otherwise we walk through every field.
+  const oneShot = startsNew && ["name", "price", "stock"].every((f) => labeledKeys.includes(f));
+  const allDone = FIELD_ORDER.every((f) => isFieldResolved(draft, f));
+
+  if (!errors.length && requiredDone && (oneShot || allDone)) {
+    const { created, product } = await createProductFromDraft(draft);
+    const chip = toProductChip(product, true);
+
+    if (!created) {
+      return {
+        content: `A product named "${product.name}" already exists in the catalog, so no duplicate was created.\nOpen in Inventory: ${chip.actionUrl}`,
+        sources: [ENDED_SOURCE],
+        products: [chip],
+      };
+    }
+
+    console.log("[ragChat] Created product from admin chat:", chip._id, chip.name);
+    return {
+      content: [
+        "Product added to NovaChic inventory:",
+        `- Product Name: ${product.name}`,
+        `- Price: $${product.price}`,
+        `- Category: ${product.category}`,
+        `- Description: ${product.description}`,
+        `- Stock Quantity: ${product.stock}`,
+        `Open in Inventory: ${chip.actionUrl}`,
+      ].join("\n"),
+      sources: [CREATED_SOURCE],
+      products: [chip],
+      createdProduct: chip,
+    };
+  }
+
+  const nextField = FIELD_ORDER.find((f) => !isFieldResolved(draft, f));
+  const summary = describeDraft(draft);
+  const parts = [];
+  if (startsNew && !labeledKeys.length) parts.push("Sure, let's add a new product.");
+  if (errors.length) parts.push(errors.join("\n"));
+  if (summary) parts.push(`So far:\n${summary}`);
+  parts.push(
+    `Please send the ${FIELD_LABELS[nextField]} (${FIELD_EXAMPLES[nextField]}).`,
+    "Tip: you can send everything at once — Add product: Name | Price: 190 | Category: Coats | Description: ... | Stock: 10. Say cancel to stop."
+  );
+
+  return {
+    content: parts.join("\n\n"),
+    sources: [FLOW_SOURCE],
+    productDraft: { ...draft, asked: nextField },
+    products: [],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Retrieval
+// ---------------------------------------------------------------------------
+
+async function retrieveContext({ prompt, embedFn, vectorSearchFn, isAdmin, limit = 6 }) {
+  const empty = { hits: [], contextChunks: [], sources: [], products: [] };
+  if (typeof vectorSearchFn !== "function") return empty;
+
+  let embedding = [];
+  if (typeof embedFn === "function") {
+    try {
+      embedding = (await embedFn(prompt)) || [];
+    } catch (err) {
+      console.warn("[ragChat] embedding skipped:", err?.message || err);
+    }
+  }
+
+  // vectorSearchFn(queryVector, { limit, queryText }) runs dense + keyword
+  // search and fuses both with RRF. With no vector it is keyword-only.
+  const hits = await vectorSearchFn(embedding, { limit, queryText: prompt });
+  if (!Array.isArray(hits) || hits.length === 0) return empty;
+
+  const contextChunks = hits.map((h) => h?.text || h?.content || "").filter(Boolean);
+  const sources = [...new Set(hits.map((h) => h?.source || h?.docId || "").filter(Boolean))];
+
+  // Product chunks carry the product id as docId: load live price/stock from
+  // MongoDB (and drop deleted products) rather than trusting the chunk text.
+  const productIds = [
+    ...new Set(
+      hits
+        .map((h) => String(h?.docId || "").replace(/^product_/, ""))
+        .filter((id) => mongoose.Types.ObjectId.isValid(id))
+    ),
+  ];
+
+  let products = [];
+  if (Product && productIds.length) {
+    const docs = await Product.find({ _id: { $in: productIds }, isDeleted: { $ne: true } })
+      .select("name category price stock sizes description")
+      .lean();
+    const byId = new Map(docs.map((d) => [String(d._id), d]));
+    products = productIds.map((id) => byId.get(id)).filter(Boolean);
+  }
+
+  return {
+    hits,
+    contextChunks,
+    sources,
+    products: products.map((p) => ({ ...toProductChip(p, isAdmin), sizes: p.sizes || [] })),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Main entry
+// ---------------------------------------------------------------------------
 
 async function handleChatTurn({
   sessionId,
@@ -374,6 +503,7 @@ async function handleChatTurn({
   embedFn,
   vectorSearchFn,
   llmFn,
+  adminAnalyticsFn = null,
   historyLimit = 12,
 }) {
   const cleanSessionId = String(sessionId || "").trim();
@@ -392,14 +522,14 @@ async function handleChatTurn({
   const effectiveScope =
     roleScope || (normalizedUserId ? (isAdmin ? "admin" : "user") : "guest");
 
-  const historyFilter = buildHistoryFilter({
-    sessionId: cleanSessionId,
-    userId: normalizedUserId,
-    isAdmin,
-    roleScope: effectiveScope,
-  });
-
-  const priorMessages = await Message.find(historyFilter)
+  const priorMessages = await Message.find(
+    buildHistoryFilter({
+      sessionId: cleanSessionId,
+      userId: normalizedUserId,
+      isAdmin,
+      roleScope: effectiveScope,
+    })
+  )
     .sort({ createdAt: -1 })
     .limit(Math.max(1, Number(historyLimit) || 12))
     .lean();
@@ -413,277 +543,99 @@ async function handleChatTurn({
     ...(userEmail ? { userEmail } : {}),
   };
 
-  // 1. Hard guard: Admins cannot place customer orders
-  if (isAdmin && isOrderPlacementPrompt(prompt)) {
-    const refusal =
-      "Admins cannot place customer orders from the AI assistant. You can check live store stats, add products directly here, or manage orders in Orders Management.";
-
-    const savedDocs = await Message.insertMany([
-      {
-        ...baseDoc,
-        role: "user",
-        content: prompt,
-        createdAt: new Date(now),
-        updatedAt: new Date(now),
-      },
-      {
-        ...baseDoc,
-        role: "assistant",
-        content: refusal,
-        sources: [],
-        createdAt: new Date(now + 1),
-        updatedAt: new Date(now + 1),
-      },
-    ]);
-
+  const reply = async (assistant, extra = {}) => {
+    const savedDocs = await saveTurn(baseDoc, now, prompt, assistant);
     return {
       sessionId: cleanSessionId,
-      answer: refusal,
-      reply: refusal,
-      sources: [],
-      products: [],
+      answer: assistant.content,
+      reply: assistant.content,
+      sources: (assistant.sources || []).filter((s) => !String(s).startsWith("tool:product_flow")),
+      products: assistant.products || [],
       suggestions: [],
       chips: [],
-      blocked: true,
       savedMessageIds: savedDocs.map((d) => d._id),
+      ...extra,
     };
-  }
+  };
 
-  // 2. Direct admin product creation (one-line command OR multi-turn slot filling)
   if (isAdmin) {
-    const draft = extractProductDraftFromHistory(priorMessages, prompt);
-    const explicitSave =
-      /\b(save\s*(it|product)?|confirm\s*(add|save)?|publish\s*(product)?|add\s*(it|product)\s*now)\b/i.test(
-        prompt
-      );
-
-    if (draft.isOneLineCommand && !draft.isComplete) {
-      const missing = [
-        !draft.name ? "name" : null,
-        !Number.isFinite(draft.price) ? "price" : null,
-        !Number.isFinite(draft.stock) ? "stock" : null,
-      ].filter(Boolean);
-      const msg = `Cannot save product yet—missing: ${missing.join(", ")}. Format: Add product: Name | Price: 190 | Category: Coats | Description: ... | Stock: 10`;
-
-      const savedDocs = await Message.insertMany([
-        { ...baseDoc, role: "user", content: prompt, createdAt: new Date(now), updatedAt: new Date(now) },
-        { ...baseDoc, role: "assistant", content: msg, sources: [], createdAt: new Date(now + 1), updatedAt: new Date(now + 1) },
-      ]);
-
-      return {
-        sessionId: cleanSessionId,
-        answer: msg,
-        reply: msg,
-        sources: [],
-        products: [],
-        suggestions: [],
-        chips: [],
-        savedMessageIds: savedDocs.map((d) => d._id),
-      };
+    // 1. Add-product flow (checked first so answers such as a description that
+    //    happens to contain "total" are not hijacked by the analytics shortcut).
+    const flow = await runAdminProductFlow({ prompt, priorMessages });
+    if (flow) {
+      return reply(flow, flow.createdProduct ? { createdProduct: flow.createdProduct } : {});
     }
 
-    if (isProductCreationIntent(priorMessages, prompt, draft)) {
-      if (!Product) {
-        const msg =
-          "Product model could not be loaded on the server. Check services/ragChat.js.";
-        return {
-          sessionId: cleanSessionId,
-          answer: msg,
-          reply: msg,
+    // 2. Admins cannot place customer orders.
+    if (isOrderPlacementPrompt(prompt)) {
+      return reply(
+        {
+          content:
+            "Admins cannot place customer orders from the AI assistant. You can check live store stats, add products directly here, or manage orders in Orders Management.",
           sources: [],
-          products: [],
-          suggestions: [],
-          chips: [],
-        };
-      }
-
-      const created = await createProductFromDraft(draft);
-      console.log("[ragChat] CREATED PRODUCT IN DB:", created._id, created.name);
-
-      const answer = [
-        "Product added to NovaChic inventory:",
-        `- Product Name: ${created.name}`,
-        `- Price: $${created.price}`,
-        `- Category: ${created.category}`,
-        `- Description: ${draft.description}`,
-        `- Stock Quantity: ${created.stock}`,
-        `Open in Inventory: ${created.actionUrl}`,
-      ].join("\n");
-
-      const savedDocs = await Message.insertMany([
-        {
-          ...baseDoc,
-          role: "user",
-          content: prompt,
-          createdAt: new Date(now),
-          updatedAt: new Date(now),
         },
-        {
-          ...baseDoc,
-          role: "assistant",
-          content: answer,
-          sources: ["tool:create_product"],
-          createdAt: new Date(now + 1),
-          updatedAt: new Date(now + 1),
-        },
-      ]);
-
-      return {
-        sessionId: cleanSessionId,
-        answer,
-        reply: answer,
-        sources: ["tool:create_product"],
-        createdProduct: created,
-        products: [created],
-        suggestions: [],
-        chips: [],
-        savedMessageIds: savedDocs.map((d) => d._id),
-      };
+        { blocked: true }
+      );
     }
 
-    if (explicitSave && !draft.isComplete) {
-      const missing = [
-        !draft.name ? "name" : null,
-        !Number.isFinite(draft.price) ? "price" : null,
-        !Number.isFinite(draft.stock) ? "stock" : null,
-      ].filter(Boolean);
-      const msg = `Cannot save yet—missing: ${missing.join(", ")}. Provide Name, Price, Category, Description, and Stock.`;
-
-      const savedDocs = await Message.insertMany([
-        { ...baseDoc, role: "user", content: prompt, createdAt: new Date(now), updatedAt: new Date(now) },
-        { ...baseDoc, role: "assistant", content: msg, sources: [], createdAt: new Date(now + 1), updatedAt: new Date(now + 1) },
-      ]);
-
-      return {
-        sessionId: cleanSessionId,
-        answer: msg,
-        reply: msg,
-        sources: [],
-        products: [],
-        suggestions: [],
-        chips: [],
-        savedMessageIds: savedDocs.map((d) => d._id),
-      };
+    // 3. Live store statistics straight from MongoDB.
+    if (typeof adminAnalyticsFn === "function") {
+      const historyText = priorMessages
+        .slice(-4)
+        .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`)
+        .join("\n");
+      const analyticsAnswer = await adminAnalyticsFn(prompt, historyText);
+      if (analyticsAnswer) {
+        return reply({ content: analyticsAnswer, sources: [] }, { mode: "live-mongo-stats" });
+      }
     }
   }
 
-  const historyMessages = priorMessages.map((m) => ({
-    role: m.role === "assistant" ? "assistant" : "user",
-    content: String(m.content || ""),
-  }));
-
-  const historyText = historyMessages
-    .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`)
-    .join("\n");
-
-  let contextChunks = [];
-  let sources = [];
-  let products = [];
-
+  // 4. Regular RAG answer.
+  let retrieved = { hits: [], contextChunks: [], sources: [], products: [] };
   try {
-    if (typeof embedFn === "function" && typeof vectorSearchFn === "function") {
-      const embedding = await embedFn(prompt);
-      const hits = await vectorSearchFn({
-        embedding,
-        query: prompt,
-        limit: 6,
-        isAdmin,
-      });
-
-      if (Array.isArray(hits) && hits.length > 0) {
-        const fused = fuseWithRRF(hits, [], 60, 6);
-        contextChunks = fused
-          .map((h) => h?.text || h?.content || h?.snippet || "")
-          .filter(Boolean);
-
-        sources = [
-          ...new Set(
-            fused
-              .map(
-                (h) =>
-                  h?.source || h?.docId || (h?.name ? `product:${h.name}` : "")
-              )
-              .filter(Boolean)
-          ),
-        ];
-
-        products = fused
-          .filter((h) => h && (h._id || h.id) && h.name)
-          .map((h) => {
-            const id = String(h._id || h.id);
-            return {
-              _id: id,
-              name: h.name,
-              category: h.category,
-              price: h.price,
-              stock: h.stock,
-              actionUrl: `/admin/inventory?productId=${encodeURIComponent(id)}&view=details`,
-            };
-          });
-      }
-    }
+    retrieved = await retrieveContext({ prompt, embedFn, vectorSearchFn, isAdmin });
   } catch (err) {
     console.warn("[ragChat] retrieval skipped:", err?.message || err);
   }
 
-  const graphContext = buildProductGraphContext(products);
+  const graphContext = buildProductGraphContext(retrieved.products);
+  const liveProducts = retrieved.products
+    .map(
+      (p) =>
+        `- ${p.name} | Category: ${p.category || "Fashion"} | Price: $${p.price} | Stock: ${p.stock ?? 0}${
+          p.sizes?.length ? ` | Sizes: ${p.sizes.join(", ")}` : ""
+        }`
+    )
+    .join("\n");
 
-  const systemPrompt = isAdmin
-    ? "You are NovaChic's Admin AI assistant. Never offer to place customer orders. Never ask for or generate SKU, image URLs, or file uploads when adding products—only Name, Price, Category, Description, and Stock."
-    : "You are NovaChic's shopping assistant. Use prior conversation turns and catalog context to help with products, sizing, orders, and checkout concisely.";
+  const roleInstructions = isAdmin
+    ? "You are NovaChic's Admin AI assistant. Help with inventory, products and store operations. Never offer to place customer orders. To add a product the admin can type: Add product: Name | Price: 190 | Category: Coats | Description: ... | Stock: 10."
+    : "You are NovaChic's shopping assistant. Help customers with products, sizing, orders and checkout.";
 
-  const fullPrompt = [
-    systemPrompt,
+  const systemPrompt = [
+    roleInstructions,
+    "Answer concisely. Use the catalog context below for product facts (names, prices, stock, sizes) and never invent products, prices or stock that are not in it. If nothing relevant is in the context, say so and suggest a different search.",
     "",
-    "PRIOR CONVERSATION:",
-    historyText || "None",
+    "LIVE PRODUCT DATA (from MongoDB):",
+    liveProducts || "None matched this question.",
     "",
     "RETRIEVED CONTEXT:",
-    contextChunks.length > 0
-      ? contextChunks.join("\n---\n")
-      : "No extra context retrieved.",
+    retrieved.contextChunks.length ? retrieved.contextChunks.join("\n---\n") : "No extra context retrieved.",
     graphContext ? `\nPRODUCT GRAPH:\n${graphContext}` : "",
-    "",
-    `User: ${prompt}`,
-    "Assistant:",
-  ]
-    .filter((line) => line !== undefined)
-    .join("\n");
+  ].join("\n");
+
+  const historyMessages = priorMessages
+    .filter((m) => m.role === "user" || m.role === "assistant")
+    .map((m) => ({ role: m.role, content: String(m.content || "") }));
 
   const answer = await invokeLlm(llmFn, {
     systemPrompt,
-    historyMessages: [...historyMessages, { role: "user", content: prompt }],
-    fullPrompt,
+    messages: [...historyMessages, { role: "user", content: prompt }],
+    matches: retrieved.hits,
   });
 
-  const savedDocs = await Message.insertMany([
-    {
-      ...baseDoc,
-      role: "user",
-      content: prompt,
-      createdAt: new Date(now),
-      updatedAt: new Date(now),
-    },
-    {
-      ...baseDoc,
-      role: "assistant",
-      content: answer,
-      sources,
-      createdAt: new Date(now + 1),
-      updatedAt: new Date(now + 1),
-    },
-  ]);
-
-  return {
-    sessionId: cleanSessionId,
-    answer,
-    reply: answer,
-    sources,
-    products,
-    suggestions: [],
-    chips: [],
-    savedMessageIds: savedDocs.map((d) => d._id),
-  };
+  return reply({ content: answer, sources: retrieved.sources, products: retrieved.products });
 }
 
 module.exports = {
@@ -691,4 +643,8 @@ module.exports = {
   fuseWithRRF,
   buildProductGraphContext,
   handleChatTurn,
+  // exported for tests / reuse
+  extractLabeledFields,
+  isProductCreationPrompt,
+  runAdminProductFlow,
 };

@@ -6,6 +6,7 @@ const {
   embedFn,
   vectorSearchFn,
   generateChatReply,
+  callChatCompletion,
   llmFn: rawLlmFn,
 } = require("../services/aiClients");
 
@@ -98,12 +99,6 @@ function isNegativeReply(text = "") {
   );
 }
 
-function isAdminOrderPlacementRequest(prompt = "") {
-  return /\b(place\s+(an?\s+)?order|create\s+(an?\s+)?order|buy\s+(a\s+|an\s+|this\s+|some\s+)?product|checkout\s+(for\s+me|now)?|submit\s+(my\s+|an?\s+)?order|purchase\s+(for\s+me|now))\b/i.test(
-    prompt
-  );
-}
-
 function filterChipsToAnswer(answerText = "", candidates = []) {
   const haystack = cleanChipLabel(answerText).toLowerCase();
   const seen = new Set();
@@ -127,7 +122,7 @@ function filterChipsToAnswer(answerText = "", candidates = []) {
   return kept;
 }
 
-function sanitizeChatResult(result) {
+function sanitizeChatResult(result, { isAdmin = false } = {}) {
   if (!result || typeof result !== "object") return result;
 
   const answerText = String(result.answer || result.reply || result.text || "");
@@ -160,8 +155,10 @@ function sanitizeChatResult(result) {
             _id: id || undefined,
             name,
             actionUrl: id
-              ? `/admin/inventory?productId=${encodeURIComponent(id)}&view=details`
-              : p?.actionUrl || "/admin/inventory",
+              ? isAdmin
+                ? `/admin/inventory?productId=${encodeURIComponent(id)}&view=details`
+                : `/product/${encodeURIComponent(id)}`
+              : p?.actionUrl || (isAdmin ? "/admin/inventory" : "/shop"),
           };
         });
 
@@ -198,7 +195,7 @@ function sanitizeChatResult(result) {
 }
 
 function isAnalyticsQuestion(prompt) {
-  return /\b(how many|total|count|pending orders?|orders? (status|count|have|placed)|registered customers?|customers? (count|registered|most|top)|top customers?|most orders?|complaints?|tickets?|support)\b/i.test(
+  return /\b(how many|total|count|pending orders?|orders? (status|count|have|placed)|registered customers?|customers? (count|registered|most|top)|top customers?|most orders?|complaints?|tickets?|low stock|out of stock|store stats?)\b/i.test(
     prompt
   );
 }
@@ -212,7 +209,26 @@ async function getLiveStoreStats() {
     totalComplaints: 0,
     pendingComplaints: 0,
     topCustomers: [],
+    totalProducts: 0,
+    outOfStockProducts: 0,
+    lowStockProducts: [],
   };
+
+  const Product = tryRequire("../models/productModel");
+  if (Product) {
+    const [totalP, outP, lowP] = await Promise.all([
+      Product.countDocuments({ isDeleted: { $ne: true } }),
+      Product.countDocuments({ isDeleted: { $ne: true }, stock: { $lte: 0 } }),
+      Product.find({ isDeleted: { $ne: true }, stock: { $gt: 0, $lte: 5 } })
+        .select("name stock")
+        .sort({ stock: 1 })
+        .limit(10)
+        .lean(),
+    ]);
+    stats.totalProducts = totalP;
+    stats.outOfStockProducts = outP;
+    stats.lowStockProducts = lowP.map((p) => ({ name: p.name, stock: p.stock }));
+  }
 
   if (Order) {
     const [total, pending, byStatus, topAgg] = await Promise.all([
@@ -321,6 +337,48 @@ async function getLiveStoreStats() {
   return stats;
 }
 
+// Answers admin questions about live store numbers (orders, customers,
+// complaints, products). Returns null when the prompt is not such a question.
+async function answerAdminAnalytics(prompt, historyText = "") {
+  if (!isAnalyticsQuestion(prompt)) return null;
+
+  const stats = await getLiveStoreStats();
+
+  const analyticsPrompt = `You are NovaChic's assistant. Answer the user's question directly and concisely using ONLY the LIVE STORE STATS below and the recent conversation context. Do not mention missing data for fields that are present here.
+
+RECENT CONVERSATION:
+${historyText || "None"}
+
+LIVE STORE STATS (directly from MongoDB):
+- Total active products: ${stats.totalProducts}
+- Out-of-stock products: ${stats.outOfStockProducts}
+- Low-stock products (5 or fewer left): ${JSON.stringify(stats.lowStockProducts)}
+- Total orders: ${stats.totalOrders}
+- Pending orders: ${stats.pendingOrders}
+- Orders by status: ${JSON.stringify(stats.ordersByStatus)}
+- Registered customers: ${stats.totalCustomers}
+- Total complaints received: ${stats.totalComplaints}
+- Pending complaints: ${stats.pendingComplaints}
+- Top customers by order count: ${JSON.stringify(stats.topCustomers)}
+
+User Question: ${prompt}`;
+
+  // callChatCompletion returns null when no LLM is reachable, so we can fall
+  // back to a plain summary of the real numbers instead of a generic error.
+  let answer = "";
+  try {
+    const message = await callChatCompletion({ prompt: analyticsPrompt });
+    answer = message?.content || "";
+  } catch (err) {
+    console.error("[RAG] analytics LLM call failed:", err.message);
+  }
+
+  return (
+    String(answer || "").trim() ||
+    `Live store stats: ${stats.totalProducts} products, ${stats.totalOrders} orders (${stats.pendingOrders} pending), ${stats.totalCustomers} customers, ${stats.totalComplaints} complaints (${stats.pendingComplaints} pending).`
+  );
+}
+
 async function ingestController(req, res, next) {
   try {
     const docId = String(req.body?.docId || "").trim();
@@ -348,12 +406,13 @@ async function chatController(req, res, next) {
   try {
     const sessionId = String(req.body?.sessionId || "").trim();
     const prompt = String(req.body?.prompt || req.body?.message || "").trim();
+    // Identity comes only from the verified token: trusting body.userId would let
+    // a guest write messages into another user's saved history.
     const userId =
       req.user?._id?.toString() ||
       req.user?.id?.toString() ||
-      req.body?.userId ||
       null;
-    const userEmail = String(req.user?.email || req.body?.userEmail || "")
+    const userEmail = String(req.user?.email || "")
       .trim()
       .toLowerCase();
     const isAdmin =
@@ -370,115 +429,6 @@ async function chatController(req, res, next) {
         .json({ error: "sessionId and prompt are required." });
     }
 
-    if (isAdmin && isAdminOrderPlacementRequest(prompt)) {
-      const refusal =
-        "Admins cannot place customer orders from the AI assistant. You can view live store stats, add products directly here, or manage orders in Orders Management.";
-
-      await Message.insertMany([
-        {
-          sessionId,
-          userId,
-          roleScope,
-          ...(userEmail ? { userEmail } : {}),
-          role: "user",
-          content: prompt,
-        },
-        {
-          sessionId,
-          userId,
-          roleScope,
-          ...(userEmail ? { userEmail } : {}),
-          role: "assistant",
-          content: refusal,
-        },
-      ]);
-
-      return res.json({
-        answer: refusal,
-        reply: refusal,
-        sources: [],
-        products: [],
-        suggestions: [],
-        chips: [],
-        blocked: true,
-      });
-    }
-
-    if (isAdmin && isAnalyticsQuestion(prompt)) {
-      const recentMessages = await Message.find({
-        sessionId,
-        ...buildAdminMessageFilter(req),
-      })
-        .sort({ createdAt: -1 })
-        .limit(4)
-        .lean();
-      recentMessages.reverse();
-
-      const formattedHistory = recentMessages
-        .map(
-          (m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`
-        )
-        .join("\n");
-
-      const stats = await getLiveStoreStats();
-
-      const analyticsPrompt = `You are NovaChic's assistant. Answer the user's question directly and concisely using ONLY the LIVE STORE STATS below and the recent conversation context. Do not mention missing data for fields that are present here.
-
-RECENT CONVERSATION:
-${formattedHistory || "None"}
-
-LIVE STORE STATS (directly from MongoDB):
-- Total orders: ${stats.totalOrders}
-- Pending orders: ${stats.pendingOrders}
-- Orders by status: ${JSON.stringify(stats.ordersByStatus)}
-- Registered customers: ${stats.totalCustomers}
-- Total complaints received: ${stats.totalComplaints}
-- Pending complaints: ${stats.pendingComplaints}
-- Top customers by order count: ${JSON.stringify(stats.topCustomers)}
-
-User Question: ${prompt}`;
-
-      const rawReply = await llmFn({ prompt: analyticsPrompt });
-      const answer =
-        typeof rawReply === "string"
-          ? rawReply
-          : rawReply?.text ||
-            rawReply?.answer ||
-            rawReply?.reply ||
-            String(rawReply);
-
-      await Message.insertMany([
-        {
-          sessionId,
-          userId,
-          roleScope,
-          ...(userEmail ? { userEmail } : {}),
-          role: "user",
-          content: prompt,
-        },
-        {
-          sessionId,
-          userId,
-          roleScope,
-          ...(userEmail ? { userEmail } : {}),
-          role: "assistant",
-          content: answer,
-        },
-      ]);
-
-      return res.json(
-        sanitizeChatResult({
-          answer,
-          reply: answer,
-          sources: [],
-          products: [],
-          suggestions: [],
-          chips: [],
-          mode: "live-mongo-stats",
-        })
-      );
-    }
-
     const result = await handleChatTurn({
       sessionId,
       userId,
@@ -489,9 +439,11 @@ User Question: ${prompt}`;
       embedFn,
       vectorSearchFn,
       llmFn,
+      historyLimit: isAdmin ? 20 : 12,
+      adminAnalyticsFn: isAdmin ? answerAdminAnalytics : null,
     });
 
-    return res.json(sanitizeChatResult(result));
+    return res.json(sanitizeChatResult(result, { isAdmin }));
   } catch (err) {
     console.error("[RAG] chatController error:", err);
     return next(err);

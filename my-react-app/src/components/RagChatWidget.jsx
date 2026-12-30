@@ -142,10 +142,15 @@ export default function RagChatWidget({ sidebar = null }) {
   const sessionsEndpoint = isAdmin
     ? `${API_BASE}/api/rag/sessions`
     : `${API_BASE}/api/rag/my-sessions`;
-  const sessionThreadEndpoint = (id) =>
-    isAdmin
-      ? `${API_BASE}/api/rag/sessions/${encodeURIComponent(id)}`
-      : `${API_BASE}/api/rag/my-sessions/${encodeURIComponent(id)}`;
+  // Memoized: a new function on every render made loadThread change every
+  // render, which re-ran the history effect in an endless fetch loop.
+  const sessionThreadEndpoint = useCallback(
+    (id) =>
+      isAdmin
+        ? `${API_BASE}/api/rag/sessions/${encodeURIComponent(id)}`
+        : `${API_BASE}/api/rag/my-sessions/${encodeURIComponent(id)}`,
+    [isAdmin]
+  );
 
   const [sessions, setSessions] = useState([]);
   const [sessionId, setSessionId] = useState("");
@@ -785,11 +790,12 @@ export default function RagChatWidget({ sidebar = null }) {
                         type="button"
                         onClick={() =>
                           navigate(
-                            isAdmin && p._id
-                              ? `/admin/inventory?productId=${p._id}`
-                              : p._id
-                                ? `/product/${p._id}`
-                                : "/shop"
+                            p.actionUrl ||
+                              (isAdmin && p._id
+                                ? `/admin/inventory?productId=${p._id}`
+                                : p._id
+                                  ? `/product/${p._id}`
+                                  : "/shop")
                           )
                         }
                         style={{

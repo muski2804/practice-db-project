@@ -40,6 +40,22 @@ const syncProductToRag = async (product, { strictEmbeddings = false } = {}) => {
   });
 };
 
+// True when the product's chunks were written after its last update and carry
+// a vector, so startup warm-up can skip it instead of re-embedding the whole
+// catalog (and burning embedding quota) on every restart.
+const isProductIndexFresh = async (product) => {
+  if (!product || !product._id) return false;
+  const chunk = await Chunk.findOne({ docId: `product_${product._id}` })
+    .select("updatedAt embedding")
+    .sort({ updatedAt: 1 })
+    .lean();
+  if (!chunk || !Array.isArray(chunk.embedding) || chunk.embedding.length === 0) {
+    return false;
+  }
+  const productUpdated = new Date(product.updatedAt || 0).getTime();
+  return new Date(chunk.updatedAt || 0).getTime() >= productUpdated;
+};
+
 const removeProductFromRag = async (productId) => {
   if (!productId) return null;
 
@@ -49,6 +65,8 @@ const removeProductFromRag = async (productId) => {
 };
 
 module.exports = {
+  buildProductText,
+  isProductIndexFresh,
   syncProductToRag,
   removeProductFromRag,
   deleteProductFromRag: removeProductFromRag,

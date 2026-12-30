@@ -32,9 +32,12 @@ function getUserAuthInfo() {
 
   const userId = String(user?._id || user?.id || "").trim();
   const email = String(user?.email || "").trim().toLowerCase();
-  const isLoggedIn = Boolean(token || userId || email);
+  // Saved history needs a token: the server identifies users only from it.
+  const isLoggedIn = Boolean(token);
+  const isAdmin =
+    String(localStorage.getItem("role") || user?.role || "").toLowerCase() === "admin";
 
-  return { token, userId, email, isLoggedIn };
+  return { token, userId, email, isLoggedIn, isAdmin };
 }
 
 export default function CustomerChatWidget() {
@@ -65,10 +68,17 @@ export default function CustomerChatWidget() {
     ? { Authorization: `Bearer ${auth.token}` }
     : {};
 
+  // Admins (this widget is also on the admin dashboard) keep their chats under
+  // /rag/sessions; customers under /rag/my-sessions. Guests have no saved history.
+  const sessionsBase = auth.isAdmin ? "/rag/sessions" : "/rag/my-sessions";
+
   async function loadUserSessions() {
     if (!auth.isLoggedIn) return;
     try {
-      const res = await api.get("/rag/my-sessions", { headers: authHeaders });
+      const res = await api.get(sessionsBase, {
+        headers: authHeaders,
+        skipErrorToast: true,
+      });
       setSessions(res.data?.sessions || []);
     } catch {
       // Ignore if unauthenticated
@@ -76,12 +86,10 @@ export default function CustomerChatWidget() {
   }
 
   async function loadThread(targetSessionId) {
-    if (!targetSessionId) return;
+    if (!targetSessionId || !auth.isLoggedIn) return;
     try {
-      const endpoint = auth.isLoggedIn
-        ? `/rag/my-sessions/${encodeURIComponent(targetSessionId)}`
-        : `/rag/sessions/${encodeURIComponent(targetSessionId)}`;
-      const res = await api.get(endpoint, { headers: authHeaders });
+      const endpoint = `${sessionsBase}/${encodeURIComponent(targetSessionId)}`;
+      const res = await api.get(endpoint, { headers: authHeaders, skipErrorToast: true });
       const rows = Array.isArray(res.data?.messages) ? res.data.messages : [];
       setMessages(
         rows.map((m) => ({

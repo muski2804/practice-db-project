@@ -263,9 +263,9 @@ function formatFallback(matches = [], prompt = "") {
   }
 
   if (uniqueNames.length > 0) {
-    return `No exact match is available right now. You can check ${uniqueNames
-      .slice(0, 2)
-      .join(" or ")} in NovaChic, or try again in a moment.`;
+    return `Here is what I found in NovaChic: ${uniqueNames
+      .slice(0, 3)
+      .join(", ")}. (The AI assistant is temporarily unavailable, so this is a basic search result — please try again in a moment for a full answer.)`;
   }
 
   return "No other options are available right now. Please try another keyword or check back shortly.";
@@ -324,6 +324,22 @@ function tripEmbedCooldown(rawText = "", status = 429) {
   }
 }
 
+// Target vector size. Gemini's gemini-embedding-001 returns 3072 numbers unless
+// told otherwise, so we always request the configured size for consistency.
+function targetEmbeddingDim() {
+  const n = Number(process.env.EMBEDDING_DIMENSIONS || process.env.EMBEDDING_DIM || 768);
+  return Number.isInteger(n) && n > 0 ? n : 768;
+}
+
+// Vectors from different models live in different spaces and must never be
+// compared. The model tag rides along on the array (ignored by Mongo/JSON).
+function tagVector(vector, modelTag) {
+  if (Array.isArray(vector) && vector.length > 0) {
+    Object.defineProperty(vector, "model", { value: modelTag, enumerable: false, configurable: true });
+  }
+  return vector;
+}
+
 async function embedWithOpenRouter(cleanText, { strict = false } = {}) {
   const openRouterKey = (process.env.OPENROUTER_API_KEY || "").trim();
   if (!openRouterKey) return [];
@@ -342,7 +358,12 @@ async function embedWithOpenRouter(cleanText, { strict = false } = {}) {
         Authorization: `Bearer ${openRouterKey}`,
       },
       signal: controller.signal,
-      body: JSON.stringify({ model, input: cleanText }),
+      body: JSON.stringify({
+        model,
+        input: cleanText,
+        // OpenAI text-embedding-3-* models can shorten vectors to match our size.
+        ...(/text-embedding-3/i.test(model) ? { dimensions: targetEmbeddingDim() } : {}),
+      }),
     });
     const raw = await res.text();
     if (!res.ok) {
@@ -352,7 +373,7 @@ async function embedWithOpenRouter(cleanText, { strict = false } = {}) {
     }
     const data = JSON.parse(raw);
     const vec = data?.data?.[0]?.embedding;
-    return Array.isArray(vec) && vec.length > 0 ? vec : [];
+    return Array.isArray(vec) && vec.length > 0 ? tagVector(vec, `openrouter:${model}`) : [];
   } catch (err) {
     if (strict) throw err;
     return [];
@@ -381,7 +402,7 @@ async function embedText(text, { strict = false, bypassCooldown = false } = {}) 
   if (cached) return cached;
 
   const apiKey = (process.env.GEMINI_API_KEY || process.env.GEMINI_SECRET_KEY || "").trim();
-  const outputDimensionality = Number(process.env.EMBEDDING_DIMENSIONS || 0);
+  const outputDimensionality = targetEmbeddingDim();
 
   const inCooldown = !bypassCooldown && Date.now() < embedCooldownUntil;
   if (inCooldown || !apiKey) {
@@ -453,6 +474,7 @@ async function embedText(text, { strict = false, bypassCooldown = false } = {}) 
       return [];
     }
 
+    tagVector(values, `gemini:${model}`);
     setCachedEmbedding(cacheKey, values);
     return values;
   } catch (err) {
@@ -525,9 +547,14 @@ async function vectorSearchFn(queryVector, { limit = 5, queryText = "", namespac
   const denseResults = [];
 
   if (Array.isArray(queryVector) && queryVector.length > 0) {
+    const queryModel = queryVector.model || "";
     const embeddedChunks = await Chunk.find({
       ...chunkQuery,
       "embedding.0": { $exists: true },
+      // Chunks written before model tagging have no tag; still compare those.
+      ...(queryModel
+        ? { "metadata.embeddingModel": { $in: [queryModel, null, ""] } }
+        : {}),
     })
       .select("docId source text embedding namespace metadata")
       .lean();

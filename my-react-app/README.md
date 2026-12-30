@@ -24,15 +24,15 @@ npm run dev        # http://localhost:5173
 
 ### Environment variables (optional)
 
-Create `my-react-app/.env.local`:
+Copy `.env.example` to `my-react-app/.env`:
 
 ```
+VITE_API_URL=http://127.0.0.1:5000
 VITE_GOOGLE_CLIENT_ID=your-google-oauth-client-id
 VITE_STRIPE_PUBLISHABLE_KEY=pk_test_xxx
-VITE_API_URL=http://127.0.0.1:5000
 ```
 
-Note: most files still call the API at the hard-coded `http://127.0.0.1:5000` (see `src/api/axios.js`, `src/services/api.js` and the chat components); only the Inventory page reads `VITE_API_URL`. To use another backend address, change it in those places.
+`VITE_API_URL` is the backend address, without `/api`. Every page reads it from `src/config.js` (`BACKEND_URL` and `API_URL`), which is the only place with a fallback (`http://127.0.0.1:5000`). Restart `npm run dev` after changing `.env`.
 
 The dev server must run on port 5173 (`localhost` or `127.0.0.1`), because that is the origin the backend allows through CORS. For other origins set `FRONTEND_URL` in the server `.env`.
 

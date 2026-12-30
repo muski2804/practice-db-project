@@ -1,8 +1,9 @@
 import axios from "axios";
 import { toast } from "react-toastify";
+import { BACKEND_URL } from "../config.js";
 
 const API = axios.create({
-  baseURL: "http://127.0.0.1:5000/api",
+  baseURL: `${BACKEND_URL}/api`,
 });
 
 API.interceptors.request.use((config) => {

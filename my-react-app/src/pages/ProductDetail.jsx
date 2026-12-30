@@ -6,8 +6,8 @@ import Sidebar from "../components/Sidebar";
 import { addToCart } from "../redux/cartSlice";
 import API from "../services/api";
 import { getProductSizes } from "../utils/productSizes";
+import { BACKEND_URL } from "../config.js";
 
-const BACKEND_URL = "http://127.0.0.1:5000";
 
 function resolveImageUrl(imagePath) {
   if (!imagePath) return "";

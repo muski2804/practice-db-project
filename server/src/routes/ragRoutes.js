@@ -177,6 +177,15 @@ async function optionalAuth(req, res, next) {
   }
 
   let finished = false;
+  // A token was sent but is expired/invalid. Saving the turn as a guest would
+  // make it vanish from the user's history, so ask them to log in again.
+  const rejectStaleToken = () =>
+    res.status(401).json({
+      error: "Your login session has expired. Please log in again to keep your chat history.",
+      message: "Your login session has expired. Please log in again.",
+      authExpired: true,
+    });
+
   const fallbackRes = {
     status(code) {
       this._status = code;
@@ -193,8 +202,7 @@ async function optionalAuth(req, res, next) {
         );
       }
       req.user = null;
-      normalizeUserRole(req);
-      return next();
+      return rejectStaleToken();
     },
   };
 
@@ -202,6 +210,7 @@ async function optionalAuth(req, res, next) {
     await authMiddleware.optionalProtect(req, fallbackRes, () => {
       if (finished) return;
       finished = true;
+      if (!req.user) return rejectStaleToken();
       normalizeUserRole(req);
       return next();
     });
@@ -209,11 +218,10 @@ async function optionalAuth(req, res, next) {
     if (finished) return;
     finished = true;
     if (process.env.DEBUG_RAG_AUTH === "true") {
-      console.warn("[RAG optionalAuth] Token fallback to guest:", err.message);
+      console.warn("[RAG optionalAuth] Rejecting invalid token:", err.message);
     }
     req.user = null;
-    normalizeUserRole(req);
-    return next();
+    return rejectStaleToken();
   }
 }
 

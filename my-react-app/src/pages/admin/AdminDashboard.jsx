@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import Sidebar from "../../components/Sidebar";
 import CustomerChatWidget from "../../components/CustomerChatWidget";
+import { BACKEND_URL } from "../../config.js";
 export default function AdminDashboard() {
   const [activeTab, setActiveTab] = useState("overview");
   const [orders, setOrders] = useState([]);
@@ -22,9 +23,9 @@ export default function AdminDashboard() {
     setLoading(true);
     try {
       const [orderRes, prodRes, userRes] = await Promise.all([
-        fetch("http://127.0.0.1:5000/api/orders", { headers }),
-        fetch("http://127.0.0.1:5000/api/products", { headers }),
-        fetch("http://127.0.0.1:5000/api/users", { headers }),
+        fetch(`${BACKEND_URL}/api/orders`, { headers }),
+        fetch(`${BACKEND_URL}/api/products`, { headers }),
+        fetch(`${BACKEND_URL}/api/users`, { headers }),
       ]);
 
       if (orderRes.ok) {
@@ -53,7 +54,7 @@ export default function AdminDashboard() {
   // Order Actions (Accept/Pack or Cancel/Reject)
   const handleOrderStatus = async (orderId, endpoint, successMessage) => {
     try {
-      const response = await fetch(`http://127.0.0.1:5000/api/orders/${orderId}/${endpoint}`, {
+      const response = await fetch(`${BACKEND_URL}/api/orders/${orderId}/${endpoint}`, {
         method: "PUT",
         headers,
       });

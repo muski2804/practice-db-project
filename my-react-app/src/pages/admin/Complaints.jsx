@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "react-toastify";
 import Sidebar from "../../components/Sidebar";
+import { BACKEND_URL } from "../../config.js";
 
-const API_BASE = "http://127.0.0.1:5000/api/complaints";
+const API_BASE = `${BACKEND_URL}/api/complaints`;
 
 const DEMO_COMPLAINTS = [
   {

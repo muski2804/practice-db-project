@@ -5,8 +5,8 @@ import toast from "react-hot-toast";
 import api from "../api/axios";
 import Sidebar from "../components/Sidebar";
 import { addToCart } from "../redux/cartSlice";
+import { BACKEND_URL } from "../config.js";
 
-const BACKEND_URL = "http://127.0.0.1:5000";
 const DEFAULT_SIZES = ["Small", "Medium", "Large", "XL"];
 
 const TWENTY_ITEMS = [

@@ -9,8 +9,9 @@ import {
   updateProductInStore,
   removeProductFromStore,
 } from "../../redux/productSlice";
+import { BACKEND_URL } from "../../config.js";
 
-const API_BASE = "http://127.0.0.1:5000";
+const API_BASE = BACKEND_URL;
 const PRODUCTS_API = `${API_BASE}/api/products`;
 const CATEGORIES_API = `${API_BASE}/api/categories`;
 

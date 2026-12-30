@@ -3,8 +3,9 @@ import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "react-toastify";
 import Sidebar from "../../components/Sidebar";
 import { PRODUCTS } from "../../data/products";
+import { BACKEND_URL } from "../../config.js";
 
-const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:5000";
+const API_BASE = BACKEND_URL;
 
 const extractImageList = (product) => {
   if (!product) return [];

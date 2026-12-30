@@ -40,6 +40,21 @@ function getUserAuthInfo() {
   return { token, userId, email, isLoggedIn, isAdmin };
 }
 
+function headerButtonStyle(primary) {
+  return {
+    padding: "4px 10px",
+    borderRadius: 6,
+    border: primary ? "none" : "1px solid #3f3f46",
+    background: primary ? "#ffffff" : "#18181b",
+    color: primary ? "#000000" : "#f4f4f5",
+    fontSize: 11,
+    fontWeight: 700,
+    cursor: "pointer",
+    whiteSpace: "nowrap",
+    flexShrink: 0,
+  };
+}
+
 export default function CustomerChatWidget() {
   const auth = getUserAuthInfo();
   const storageKey = auth.isLoggedIn
@@ -148,7 +163,7 @@ export default function CustomerChatWidget() {
           ...(auth.userId ? { userId: auth.userId } : {}),
           ...(auth.email ? { userEmail: auth.email } : {}),
         },
-        { headers: authHeaders }
+        { headers: authHeaders, skipErrorToast: true }
       );
 
       const reply = stripFormattingArtifacts(
@@ -160,7 +175,11 @@ export default function CustomerChatWidget() {
       ]);
       await loadUserSessions();
     } catch (err) {
-      setError(err.response?.data?.error || "Could not send message.");
+      setError(
+        err.response?.status === 401
+          ? "Your login session has expired, so this message was not saved. Please log in again."
+          : err.response?.data?.error || "Could not send message."
+      );
     } finally {
       setSending(false);
     }
@@ -195,8 +214,8 @@ export default function CustomerChatWidget() {
         position: "fixed",
         bottom: 20,
         right: 20,
-        width: 390,
-        maxHeight: "75vh",
+        width: "min(390px, calc(100vw - 40px))",
+        height: "min(560px, 75vh)",
         display: "flex",
         flexDirection: "column",
         background: "#09090b",
@@ -217,8 +236,8 @@ export default function CustomerChatWidget() {
           gap: 8,
         }}
       >
-        <strong style={{ fontSize: 13 }}>NovaChic AI</strong>
-        <div style={{ display: "flex", gap: 6 }}>
+        <strong style={{ fontSize: 13, whiteSpace: "nowrap" }}>NovaChic AI</strong>
+        <div style={{ display: "flex", gap: 6, alignItems: "center", minWidth: 0 }}>
           {auth.isLoggedIn && sessions.length > 0 && (
             <select
               value={sessionId}
@@ -234,6 +253,8 @@ export default function CustomerChatWidget() {
                 borderRadius: 6,
                 fontSize: 11,
                 maxWidth: 150,
+                minWidth: 0,
+                padding: "4px 6px",
               }}
             >
               {sessions.map((s) => (
@@ -243,13 +264,14 @@ export default function CustomerChatWidget() {
               ))}
             </select>
           )}
-          <button type="button" onClick={startNewChat} style={{ fontSize: 11 }}>
-            + New
+          <button type="button" onClick={startNewChat} style={headerButtonStyle(true)}>
+            + New Chat
           </button>
           <button
             type="button"
             onClick={() => setOpen(false)}
-            style={{ fontSize: 11 }}
+            aria-label="Close chat"
+            style={headerButtonStyle(false)}
           >
             ✕
           </button>
@@ -315,7 +337,16 @@ export default function CustomerChatWidget() {
             fontSize: 12.5,
           }}
         />
-        <button type="submit" disabled={sending || !input.trim()}>
+        <button
+          type="submit"
+          disabled={sending || !input.trim()}
+          style={{
+            ...headerButtonStyle(true),
+            padding: "8px 14px",
+            fontSize: 12.5,
+            opacity: sending || !input.trim() ? 0.6 : 1,
+          }}
+        >
           Send
         </button>
       </form>

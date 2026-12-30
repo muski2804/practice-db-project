@@ -88,7 +88,7 @@ exports.login = async (req, res) => {
     const token = jwt.sign(
       { userId: user._id, role: user.role },
       process.env.JWT_SECRET || 'your_super_secret_key',
-      { expiresIn: '2h' }
+      { expiresIn: '30d' }
     );
 
     const userPayload = {
@@ -204,7 +204,7 @@ exports.googleLogin = async (req, res) => {
     const token = jwt.sign(
       { userId: user._id, role: user.role },
       process.env.JWT_SECRET || 'your_super_secret_key',
-      { expiresIn: '2h' }
+      { expiresIn: '30d' }
     );
 
     const userPayload = {

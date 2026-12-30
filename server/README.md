@@ -100,7 +100,7 @@ Logged in as admin, the same endpoint also handles:
 
 - **Add a product.** In one message:
   `Add product: Classic Wool Coat | Price: 190 | Category: Coats | Description: Warm winter coat | Stock: 10`
-  (name, price and stock are required; category defaults to *Fashion*). Or step by step: type `add a new product` and the assistant asks for name → price → category → description → stock. Category and description accept `skip`; `cancel` stops. The product is saved to MongoDB, indexed for RAG, and the reply links to it in Inventory. A product with the same name is not duplicated.
+  (name, price and stock are required; category defaults to *Fashion*). Without labels, values separated by `|` are read in the order name | price | category | description | stock, e.g. `Knitted Cardigan | 100 | Shirts | Soft knit | 5` (with or without `Add product:` in front). Roman Urdu such as `product add karo` also starts the flow. Or step by step: type `add a new product` and the assistant asks for name → price → category → description → stock. Category and description accept `skip`; `cancel` stops. The product is saved to MongoDB, indexed for RAG, and the reply links to it in Inventory. A product with the same name is not duplicated.
 - **Live stats.** Questions like "how many pending orders?", "top customers", "low stock" or "total products" are answered from live MongoDB counts.
 - Admins cannot place customer orders from the chat.
 

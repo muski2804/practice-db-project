@@ -247,6 +247,59 @@ function extractLabeledFields(text = "") {
   return found;
 }
 
+// Values separated by "|" with no labels, in the order name, price, category,
+// description, stock. Returns null when the text is not in that shape.
+function extractPositionalFields(text = "", startField = "name") {
+  const src = String(text || "");
+  if (!src.includes("|")) return null;
+  LABEL_RX.lastIndex = 0;
+  if (LABEL_RX.test(src)) {
+    LABEL_RX.lastIndex = 0;
+    return null;
+  }
+  LABEL_RX.lastIndex = 0;
+
+  // Drop a leading command such as "Add product:" or "product add karo:".
+  const body = src.replace(
+    /^\s*(?:(?:please\s+)?(?:add|create|insert|new)\s+(?:a\s+|an\s+|new\s+|the\s+)*(?:product|item)|(?:naya\s+|new\s+|ek\s+|aik\s+)?(?:product|item)\s+(?:add|create|bana|banao|bana\s+do)(?:\s+(?:karo|kro|kar\s+do|krdo|do))?)\s*(?:[:=-]\s*)?/i,
+    ""
+  );
+  let parts = body.split("|").map((p) => cleanValue(p));
+  if (parts.filter(Boolean).length < 2) return null;
+
+  // Four or more values is a whole product, so it starts at the name even if
+  // we were in the middle of asking for another field.
+  const start = parts.length >= 4 || !FIELD_ORDER.includes(startField) ? "name" : startField;
+  const fields = FIELD_ORDER.slice(FIELD_ORDER.indexOf(start));
+
+  // Extra "|" inside the description: keep the last values for later fields.
+  const di = fields.indexOf("description");
+  if (parts.length > fields.length && di >= 0) {
+    const extra = parts.length - fields.length;
+    parts = [
+      ...parts.slice(0, di),
+      parts.slice(di, di + extra + 1).join(" | "),
+      ...parts.slice(di + extra + 1),
+    ];
+  }
+
+  const found = {};
+  fields.forEach((field, i) => {
+    if (parts[i]) found[field] = parts[i];
+  });
+  return Object.keys(found).length ? found : null;
+}
+
+// "Name | 100 | Category | Description | 5" sent on its own: a whole product.
+function looksLikeProductLine(text = "") {
+  const f = extractPositionalFields(text, "name");
+  return Boolean(
+    f && f.name && f.stock &&
+    Number.isFinite(parseAmount(f.price)) &&
+    Number.isFinite(parseAmount(f.stock, { integer: true }))
+  );
+}
+
 function parseAmount(value, { integer = false } = {}) {
   const m = String(value ?? "").replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
   if (!m) return NaN;
@@ -363,7 +416,8 @@ async function runAdminProductFlow({ prompt, priorMessages }) {
       ? lastAssistant.productDraft
       : null;
 
-  const startsNew = isProductCreationPrompt(prompt);
+  const startsNew =
+    isProductCreationPrompt(prompt) || (!activeDraft && looksLikeProductLine(prompt));
   if (!activeDraft && !startsNew) return null;
 
   if (activeDraft && /^\s*(cancel|stop|abort|exit|never\s*mind)\b/i.test(prompt)) {
@@ -382,7 +436,11 @@ async function runAdminProductFlow({ prompt, priorMessages }) {
   delete draft.asked;
 
   const errors = [];
-  const labeled = extractLabeledFields(prompt);
+  // "Knitted Cardigan | 100$ | Shirt | Soft knit | 5" (no labels) is read by
+  // position; labeled input ("Price: 100") is read by label.
+  const labeled =
+    extractPositionalFields(prompt, startsNew ? "name" : asked) ||
+    extractLabeledFields(prompt);
   const labeledKeys = Object.keys(labeled);
 
   for (const field of labeledKeys) applyField(draft, field, labeled[field], errors);
@@ -443,7 +501,7 @@ async function runAdminProductFlow({ prompt, priorMessages }) {
   if (summary) parts.push(`So far:\n${summary}`);
   parts.push(
     `Please send the ${FIELD_LABELS[nextField]} (${FIELD_EXAMPLES[nextField]}).`,
-    "Tip: you can send everything at once — Add product: Name | Price: 190 | Category: Coats | Description: ... | Stock: 10. Say cancel to stop."
+    "Tip: you can send everything in one line, in this order — Name | Price | Category | Description | Stock (e.g. Knitted Cardigan | 100 | Shirts | Soft knit | 5). Say cancel to stop."
   );
 
   return {
@@ -687,6 +745,7 @@ module.exports = {
   handleChatTurn,
   // exported for tests / reuse
   extractLabeledFields,
+  extractPositionalFields,
   isProductCreationPrompt,
   claimsProductWrite,
   runAdminProductFlow,

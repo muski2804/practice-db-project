@@ -97,6 +97,12 @@ async function invokeLlm(llmFn, { systemPrompt, messages, matches }) {
   return "I couldn't generate a response right now. Please try again.";
 }
 
+function claimsProductWrite(text = "") {
+  return /\b(product|item|it)\b[^.\n]{0,60}\b(has been|have been|was|is now|successfully)\s+(added|created|saved|inserted|listed|updated)\b|\b(i(?:'ve| have)?|i've)\s+(successfully\s+)?(added|created|saved|inserted|listed)\b/i.test(
+    String(text || "")
+  );
+}
+
 function isOrderPlacementPrompt(text = "") {
   return /\b(place\s+(an?\s+)?order|create\s+(an?\s+)?order|buy\s+(a\s+|an\s+|this\s+|some\s+)?product|checkout\s+(for\s+me|now)?|submit\s+(my\s+|an?\s+)?order)\b/i.test(
     text
@@ -173,11 +179,17 @@ const LABEL_TO_FIELD = {
   quantity: "stock",
 };
 
-const START_INTENT_RX =
-  /\b(add|create|insert|list|upload|new)\s+(?:a\s+|an\s+|new\s+|the\s+|this\s+|one\s+|another\s+)*product\b/i;
+// "add a new product", "create product", "new item: …", "add X to inventory",
+// and Roman Urdu such as "product add karo" / "naya product bana do".
+const START_INTENT_RXS = [
+  /\b(add|create|insert|list|upload|new|register|save)\s+(?:a\s+|an\s+|new\s+|the\s+|this\s+|one\s+|another\s+)*(product|item|listing)s?\b/i,
+  /\b(add|put|insert|save)\b.{1,80}\b(to|in|into)\s+(?:the\s+)?(inventory|catalog(?:ue)?|store|shop|db|database)\b/i,
+  /\b(?:naya|nai|new|ek|aik|1)?\s*(product|item)\s+(add|create|insert|save|bana|banao|banado|bana\s+do|daal|dalo|daal\s+do|shamil)\b/i,
+];
 
 function isProductCreationPrompt(text = "") {
-  return START_INTENT_RX.test(String(text || ""));
+  const t = String(text || "");
+  return START_INTENT_RXS.some((rx) => rx.test(t));
 }
 
 function cleanValue(value = "") {
@@ -210,10 +222,15 @@ function extractLabeledFields(text = "") {
   // "Add product: Blue Coat | Price: 190" / "add a product called Blue Coat"
   if (found.name === undefined) {
     const header = src.match(
-      /\b(?:add|create|insert|list|new)\s+(?:a\s+|an\s+|new\s+|the\s+|this\s+)*product\s*(?:[:=]|\s-\s|\s+(?:called|named|titled)\s+)\s*/i
+      /(?:\b(?:add|create|insert|list|new)\s+(?:a\s+|an\s+|new\s+|the\s+|this\s+)*(?:product|item)|\b(?:product|item)\s+(?:add|create|bana|banao|bana\s+do|daal\s+do|dalo)(?:\s+(?:karo|kro|kar\s+do|krdo|do))?)\s*(?:[:=]|\s-\s|\s+(?:called|named|titled)\s+)\s*/i
     );
-    if (header) {
-      const start = header.index + header[0].length;
+    const plainHeader = header
+      ? null
+      : labels.length &&
+        src.match(/\b(?:add|create|insert|new)\s+(?:a\s+|an\s+|new\s+|the\s+)*(?:product|item)\s+(?=\S)/i);
+    const match = header || plainHeader;
+    if (match) {
+      const start = match.index + match[0].length;
       const nextLabel = labels.find((l) => l.labelStart >= start);
       const end = Math.min(
         nextLabel ? nextLabel.labelStart : src.length,
@@ -623,7 +640,7 @@ async function handleChatTurn({
       .join("\n");
 
     const roleInstructions = isAdmin
-      ? "You are NovaChic's Admin AI assistant. Help with inventory, products and store operations. Never offer to place customer orders. To add a product the admin can type: Add product: Name | Price: 190 | Category: Coats | Description: ... | Stock: 10."
+      ? "You are NovaChic's Admin AI assistant. Help with inventory, products and store operations. Never offer to place customer orders. You cannot create, edit, save or delete products yourself, so never say a product was added, created, saved or updated. If the admin wants to add a product, tell them to send: Add product: Name | Price: 190 | Category: Coats | Description: ... | Stock: 10."
       : "You are NovaChic's shopping assistant. Help customers with products, sizing, orders and checkout.";
 
     const systemPrompt = [
@@ -642,11 +659,22 @@ async function handleChatTurn({
       .filter((m) => m.role === "user" || m.role === "assistant")
       .map((m) => ({ role: m.role, content: String(m.content || "") }));
 
-    const answer = await invokeLlm(llmFn, {
+    let answer = await invokeLlm(llmFn, {
       systemPrompt,
       messages: [...historyMessages, { role: "user", content: prompt }],
       matches: retrieved.hits,
     });
+
+    // Only runAdminProductFlow writes products. If the model still claims it
+    // saved one, replace the claim so the admin is not told about a product
+    // that does not exist in MongoDB.
+    if (isAdmin && claimsProductWrite(answer)) {
+      answer = [
+        "I have not saved any product: products are only created when you send the details in this format.",
+        "Add product: Name | Price: 190 | Category: Coats | Description: ... | Stock: 10",
+        'Or type "add a new product" and I will ask for each field.',
+      ].join("\n");
+    }
 
     return reply({ content: answer, sources: retrieved.sources, products: retrieved.products });
   }
@@ -660,5 +688,6 @@ module.exports = {
   // exported for tests / reuse
   extractLabeledFields,
   isProductCreationPrompt,
+  claimsProductWrite,
   runAdminProductFlow,
 };

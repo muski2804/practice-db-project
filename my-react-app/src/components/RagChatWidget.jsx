@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { BACKEND_URL } from "../config.js";
 
-const API_BASE = "http://127.0.0.1:5000";
+const API_BASE = BACKEND_URL;
 
 function stripStars(text = "") {
   return String(text || "")
@@ -335,6 +336,17 @@ export default function RagChatWidget({ sidebar = null }) {
       });
       const data = await res.json().catch(() => ({}));
 
+      if (res.status === 401 && token) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: "assistant",
+            text: "Your login session has expired, so this message was not saved. Please log in again to continue with your saved history.",
+          },
+        ]);
+        return;
+      }
+
       if (!res.ok) {
         const fallback =
           data?.answer ||
@@ -440,7 +452,11 @@ export default function RagChatWidget({ sidebar = null }) {
               : { position: "relative" }),
           }}
         >
-          <div style={{ width: "100%", minWidth: 0 }}>{sidebar}</div>
+          <div style={{ width: "100%", minWidth: 0 }}>
+            {typeof sidebar === "function"
+              ? sidebar({ close: () => setNavDrawerOpen(false), isCompact })
+              : sidebar}
+          </div>
         </div>
       ) : null}
 
@@ -492,11 +508,14 @@ export default function RagChatWidget({ sidebar = null }) {
                 color: "#a1a1aa",
                 margin: 0,
                 whiteSpace: "nowrap",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                minWidth: 0,
               }}
             >
               Saved History ({sessions.length})
             </h2>
-            <div style={{ display: "flex", gap: "6px" }}>
+            <div style={{ display: "flex", gap: "6px", flexShrink: 0 }}>
               <button
                 type="button"
                 onClick={startNewChat}
@@ -655,13 +674,20 @@ export default function RagChatWidget({ sidebar = null }) {
             </h1>
           </div>
 
-          <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+          <div
+            style={{
+              display: "flex",
+              gap: "8px",
+              alignItems: "center",
+              flexWrap: "wrap",
+            }}
+          >
             <span style={{ fontSize: "12px", color: "#71717a" }}>
               {token
                 ? "Saved to your account"
                 : "Guest mode (history not persisted)"}
             </span>
-            {!token && (
+            {(!token || isMobile) && (
               <button
                 type="button"
                 onClick={startNewChat}

@@ -558,84 +558,98 @@ async function handleChatTurn({
     };
   };
 
-  if (isAdmin) {
-    // 1. Add-product flow (checked first so answers such as a description that
-    //    happens to contain "total" are not hijacked by the analytics shortcut).
-    const flow = await runAdminProductFlow({ prompt, priorMessages });
-    if (flow) {
-      return reply(flow, flow.createdProduct ? { createdProduct: flow.createdProduct } : {});
-    }
+  try {
+    return await answerTurn();
+  } catch (err) {
+    // Never lose the user's message: save the turn with an apology instead of
+    // failing the whole request (which used to leave nothing in history).
+    console.error("[ragChat] turn failed:", err?.message || err);
+    return reply({
+      content: "Sorry, something went wrong while answering. Please try again.",
+      sources: [],
+    }, { failed: true });
+  }
 
-    // 2. Admins cannot place customer orders.
-    if (isOrderPlacementPrompt(prompt)) {
-      return reply(
-        {
-          content:
-            "Admins cannot place customer orders from the AI assistant. You can check live store stats, add products directly here, or manage orders in Orders Management.",
-          sources: [],
-        },
-        { blocked: true }
-      );
-    }
+  async function answerTurn() {
+    if (isAdmin) {
+      // 1. Add-product flow (checked first so answers such as a description that
+      //    happens to contain "total" are not hijacked by the analytics shortcut).
+      const flow = await runAdminProductFlow({ prompt, priorMessages });
+      if (flow) {
+        return reply(flow, flow.createdProduct ? { createdProduct: flow.createdProduct } : {});
+      }
 
-    // 3. Live store statistics straight from MongoDB.
-    if (typeof adminAnalyticsFn === "function") {
-      const historyText = priorMessages
-        .slice(-4)
-        .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`)
-        .join("\n");
-      const analyticsAnswer = await adminAnalyticsFn(prompt, historyText);
-      if (analyticsAnswer) {
-        return reply({ content: analyticsAnswer, sources: [] }, { mode: "live-mongo-stats" });
+      // 2. Admins cannot place customer orders.
+      if (isOrderPlacementPrompt(prompt)) {
+        return reply(
+          {
+            content:
+              "Admins cannot place customer orders from the AI assistant. You can check live store stats, add products directly here, or manage orders in Orders Management.",
+            sources: [],
+          },
+          { blocked: true }
+        );
+      }
+
+      // 3. Live store statistics straight from MongoDB.
+      if (typeof adminAnalyticsFn === "function") {
+        const historyText = priorMessages
+          .slice(-4)
+          .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`)
+          .join("\n");
+        const analyticsAnswer = await adminAnalyticsFn(prompt, historyText);
+        if (analyticsAnswer) {
+          return reply({ content: analyticsAnswer, sources: [] }, { mode: "live-mongo-stats" });
+        }
       }
     }
+
+    // 4. Regular RAG answer.
+    let retrieved = { hits: [], contextChunks: [], sources: [], products: [] };
+    try {
+      retrieved = await retrieveContext({ prompt, embedFn, vectorSearchFn, isAdmin });
+    } catch (err) {
+      console.warn("[ragChat] retrieval skipped:", err?.message || err);
+    }
+
+    const graphContext = buildProductGraphContext(retrieved.products);
+    const liveProducts = retrieved.products
+      .map(
+        (p) =>
+          `- ${p.name} | Category: ${p.category || "Fashion"} | Price: $${p.price} | Stock: ${p.stock ?? 0}${
+            p.sizes?.length ? ` | Sizes: ${p.sizes.join(", ")}` : ""
+          }`
+      )
+      .join("\n");
+
+    const roleInstructions = isAdmin
+      ? "You are NovaChic's Admin AI assistant. Help with inventory, products and store operations. Never offer to place customer orders. To add a product the admin can type: Add product: Name | Price: 190 | Category: Coats | Description: ... | Stock: 10."
+      : "You are NovaChic's shopping assistant. Help customers with products, sizing, orders and checkout.";
+
+    const systemPrompt = [
+      roleInstructions,
+      "Answer concisely. Use the catalog context below for product facts (names, prices, stock, sizes) and never invent products, prices or stock that are not in it. If nothing relevant is in the context, say so and suggest a different search.",
+      "",
+      "LIVE PRODUCT DATA (from MongoDB):",
+      liveProducts || "None matched this question.",
+      "",
+      "RETRIEVED CONTEXT:",
+      retrieved.contextChunks.length ? retrieved.contextChunks.join("\n---\n") : "No extra context retrieved.",
+      graphContext ? `\nPRODUCT GRAPH:\n${graphContext}` : "",
+    ].join("\n");
+
+    const historyMessages = priorMessages
+      .filter((m) => m.role === "user" || m.role === "assistant")
+      .map((m) => ({ role: m.role, content: String(m.content || "") }));
+
+    const answer = await invokeLlm(llmFn, {
+      systemPrompt,
+      messages: [...historyMessages, { role: "user", content: prompt }],
+      matches: retrieved.hits,
+    });
+
+    return reply({ content: answer, sources: retrieved.sources, products: retrieved.products });
   }
-
-  // 4. Regular RAG answer.
-  let retrieved = { hits: [], contextChunks: [], sources: [], products: [] };
-  try {
-    retrieved = await retrieveContext({ prompt, embedFn, vectorSearchFn, isAdmin });
-  } catch (err) {
-    console.warn("[ragChat] retrieval skipped:", err?.message || err);
-  }
-
-  const graphContext = buildProductGraphContext(retrieved.products);
-  const liveProducts = retrieved.products
-    .map(
-      (p) =>
-        `- ${p.name} | Category: ${p.category || "Fashion"} | Price: $${p.price} | Stock: ${p.stock ?? 0}${
-          p.sizes?.length ? ` | Sizes: ${p.sizes.join(", ")}` : ""
-        }`
-    )
-    .join("\n");
-
-  const roleInstructions = isAdmin
-    ? "You are NovaChic's Admin AI assistant. Help with inventory, products and store operations. Never offer to place customer orders. To add a product the admin can type: Add product: Name | Price: 190 | Category: Coats | Description: ... | Stock: 10."
-    : "You are NovaChic's shopping assistant. Help customers with products, sizing, orders and checkout.";
-
-  const systemPrompt = [
-    roleInstructions,
-    "Answer concisely. Use the catalog context below for product facts (names, prices, stock, sizes) and never invent products, prices or stock that are not in it. If nothing relevant is in the context, say so and suggest a different search.",
-    "",
-    "LIVE PRODUCT DATA (from MongoDB):",
-    liveProducts || "None matched this question.",
-    "",
-    "RETRIEVED CONTEXT:",
-    retrieved.contextChunks.length ? retrieved.contextChunks.join("\n---\n") : "No extra context retrieved.",
-    graphContext ? `\nPRODUCT GRAPH:\n${graphContext}` : "",
-  ].join("\n");
-
-  const historyMessages = priorMessages
-    .filter((m) => m.role === "user" || m.role === "assistant")
-    .map((m) => ({ role: m.role, content: String(m.content || "") }));
-
-  const answer = await invokeLlm(llmFn, {
-    systemPrompt,
-    messages: [...historyMessages, { role: "user", content: prompt }],
-    matches: retrieved.hits,
-  });
-
-  return reply({ content: answer, sources: retrieved.sources, products: retrieved.products });
 }
 
 module.exports = {

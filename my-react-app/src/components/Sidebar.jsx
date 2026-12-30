@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { toast } from 'react-toastify';
+import { BACKEND_URL } from "../config.js";
 
-const COMPLAINTS_API = 'http://127.0.0.1:5000/api/complaints';
+const COMPLAINTS_API = `${BACKEND_URL}/api/complaints`;
 
 function readStoredUser() {
   try {

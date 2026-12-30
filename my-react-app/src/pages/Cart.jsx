@@ -3,11 +3,12 @@ import { Link } from "react-router-dom";
 import { useSelector, useDispatch } from "react-redux";
 import Sidebar from "../components/Sidebar";
 import { addToCart, removeFromCart } from "../redux/cartSlice"; // adjust path if needed
+import { BACKEND_URL } from "../config.js";
 
 const getImageUrl = (img) => {
   if (!img) return "";
   if (img.startsWith("http")) return img;
-  return `http://127.0.0.1:5000${img.startsWith("/") ? "" : "/"}${img}`;
+  return `${BACKEND_URL}${img.startsWith("/") ? "" : "/"}${img}`;
 };
 
 function Cart() {

@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import Sidebar from "../components/Sidebar";
+import { BACKEND_URL } from "../config.js";
 
 function readProfileFromStorage() {
   let parsedUser = {};
@@ -63,8 +64,8 @@ export default function Profile() {
 
     async function loadUserFromApi() {
       const endpoints = [
-        "http://127.0.0.1:5000/api/auth/me",
-        "http://127.0.0.1:5000/api/users/profile",
+        `${BACKEND_URL}/api/auth/me`,
+        `${BACKEND_URL}/api/users/profile`,
       ];
 
       for (const url of endpoints) {

@@ -368,11 +368,14 @@ export default function AdminAiHistory() {
               color: "#a1a1aa",
               margin: 0,
               whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              minWidth: 0,
             }}
           >
             Saved History ({sessions.length})
           </h2>
-          <div style={{ display: "flex", gap: "6px" }}>
+          <div style={{ display: "flex", gap: "6px", flexShrink: 0 }}>
             <button
               type="button"
               onClick={handleNewChat}
@@ -532,7 +535,32 @@ export default function AdminAiHistory() {
             </h1>
           </div>
 
-          <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+          <div
+            style={{
+              display: "flex",
+              gap: "8px",
+              alignItems: "center",
+              flexWrap: "wrap",
+            }}
+          >
+            {isMobile && (
+              <button
+                type="button"
+                onClick={handleNewChat}
+                style={{
+                  padding: "7px 11px",
+                  borderRadius: "6px",
+                  background: "#ffffff",
+                  color: "#000000",
+                  border: "none",
+                  fontWeight: 700,
+                  fontSize: "12px",
+                  cursor: "pointer",
+                }}
+              >
+                + New Chat
+              </button>
+            )}
             {isCompact && (
               <button
                 type="button"
@@ -681,7 +709,6 @@ export default function AdminAiHistory() {
             borderTop: "1px solid #222222",
             background: "#09090b",
             padding: "14px clamp(16px, 3vw, 28px)",
-            paddingRight: "clamp(16px, 14vw, 220px)",
             position: "relative",
             zIndex: 20,
           }}

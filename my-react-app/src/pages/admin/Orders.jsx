@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import Sidebar from "../../components/Sidebar";
+import { BACKEND_URL } from "../../config.js";
 
 export default function Orders() {
   const [orders, setOrders] = useState([]);
@@ -15,7 +16,7 @@ export default function Orders() {
   const fetchOrders = async () => {
     setLoading(true);
     try {
-      const res = await fetch("http://127.0.0.1:5000/api/orders", { headers });
+      const res = await fetch(`${BACKEND_URL}/api/orders`, { headers });
       if (res.ok) {
         const data = await res.json();
         setOrders(Array.isArray(data.orders) ? data.orders : Array.isArray(data) ? data : []);
@@ -33,7 +34,7 @@ export default function Orders() {
 
   const handleOrderAction = async (orderId, endpoint, message) => {
     try {
-      const res = await fetch(`http://127.0.0.1:5000/api/orders/${orderId}/${endpoint}`, {
+      const res = await fetch(`${BACKEND_URL}/api/orders/${orderId}/${endpoint}`, {
         method: "PUT",
         headers,
       });

@@ -82,62 +82,15 @@ function UserRoute({ children }) {
 }
 
 function UserAiChatbotPage() {
+  // RagChatWidget lays out the whole page itself (nav sidebar, saved history,
+  // thread and composer), so it is not wrapped in another header or padding:
+  // that pushed the composer below the screen.
   return (
-    <div
-      style={{
-        display: 'flex',
-        height: '100dvh',
-        width: '100%',
-        overflow: 'hidden',
-        background: '#000000',
-        color: '#ffffff',
-        boxSizing: 'border-box',
-      }}
-    >
-      <div style={{ width: 'clamp(210px, 18vw, 260px)', flexShrink: 0, height: '100dvh' }}>
-        <Sidebar docked />
-      </div>
-
-      <main
-        style={{
-          flex: 1,
-          minWidth: 0,
-          height: '100dvh',
-          overflow: 'hidden',
-          display: 'flex',
-          flexDirection: 'column',
-          padding: '24px clamp(16px, 3vw, 32px)',
-          boxSizing: 'border-box',
-        }}
-      >
-        <header
-          style={{
-            flexShrink: 0,
-            borderBottom: '1px solid #222222',
-            paddingBottom: '16px',
-            marginBottom: '20px',
-          }}
-        >
-          <div
-            style={{
-              color: '#888888',
-              fontSize: '11px',
-              letterSpacing: '2px',
-              fontWeight: 700,
-            }}
-          >
-            NOVACHIC ASSISTANT
-          </div>
-          <h2 style={{ margin: '4px 0 0 0', fontSize: '24px', fontWeight: 700 }}>
-            AI Chatbot & Saved History
-          </h2>
-        </header>
-
-        <div style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
-          <RagChatWidget />
-        </div>
-      </main>
-    </div>
+    <RagChatWidget
+      sidebar={({ close, isCompact }) => (
+        <Sidebar docked onClose={isCompact ? close : null} />
+      )}
+    />
   );
 }
 
@@ -146,7 +99,8 @@ function CustomerChatGate() {
   const path = location.pathname;
 
   const isAuthPage = path === '/login' || path === '/signup';
-  const isDedicatedChatPage = path === '/ai-chatbot';
+  // Full-page chat screens have their own composer; the floating widget would cover it.
+  const isDedicatedChatPage = path === '/ai-chatbot' || path === '/admin/ai-history';
   if (isAuthPage || isDedicatedChatPage) {
     return null;
   }

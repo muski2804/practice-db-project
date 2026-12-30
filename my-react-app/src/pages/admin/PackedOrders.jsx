@@ -3,7 +3,6 @@
 // import { toast } from "react-toastify";
 // import Sidebar from "../../components/Sidebar";
 
-// const API_BASE = "http://127.0.0.1:5000";
 // const ORDERS_API = `${API_BASE}/api/orders`;
 
 // const ORDER_STATUSES = [
@@ -346,8 +345,9 @@ import { useEffect, useState } from "react";
 import axios from "axios";
 import { toast } from "react-toastify";
 import Sidebar from "../../components/Sidebar";
+import { BACKEND_URL } from "../../config.js";
 
-const API_BASE = "http://127.0.0.1:5000";
+const API_BASE = BACKEND_URL;
 const ORDERS_API = `${API_BASE}/api/orders`;
 
 const ORDER_STATUSES = [

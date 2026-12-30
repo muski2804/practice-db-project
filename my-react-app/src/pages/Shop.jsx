@@ -4,8 +4,9 @@ import { useDispatch } from "react-redux";
 import Sidebar from "../components/Sidebar";
 import { addToCart } from "../redux/cartSlice";
 import { getProductSizes } from "../utils/productSizes";
+import { BACKEND_URL } from "../config.js";
 
-const API_BASE_URL = "http://127.0.0.1:5000";
+const API_BASE_URL = BACKEND_URL;
 
 const resolveRawImage = (product) => {
   if (!product) return "";

@@ -50,23 +50,32 @@ const complaintRoutes = loadMiddleware('./routes/complaintRoutes', 'complaintRou
 
 const app = express();
 
+const envOrigins = [process.env.FRONTEND_URL, process.env.CLIENT_URL]
+  .filter(Boolean)
+  .flatMap((value) => value.split(',').map((origin) => origin.trim()))
+  .filter(Boolean);
+
 const allowedOrigins = new Set([
   'http://localhost:5173',
   'http://127.0.0.1:5173',
-  process.env.FRONTEND_URL,
-  process.env.CLIENT_URL,
-].filter(Boolean));
+  'https://practice-db-project-my-react-app.vercel.app',
+  ...envOrigins,
+]);
+
+const vercelPreviewPattern =
+  /^https:\/\/practice-db-project-my-react(-[a-z0-9-]+)?\.vercel\.app$/;
 
 const corsOptions = {
   origin(origin, callback) {
-    if (!origin || allowedOrigins.has(origin)) {
+    if (!origin || allowedOrigins.has(origin) || vercelPreviewPattern.test(origin)) {
       return callback(null, true);
     }
-    return callback(new Error(`CORS blocked for origin: ${origin}`));
+    return callback(null, false);
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization'],
+  optionsSuccessStatus: 204,
 };
 
 app.use(cors(corsOptions));
@@ -120,8 +129,6 @@ const warmUpProductRagIndex = async () => {
   }
 
   try {
-    // Older versions declared chunks.docId as unique, which breaks documents
-    // that split into several chunks. syncIndexes drops that stale index.
     await Chunk.syncIndexes();
   } catch (error) {
     console.error('RAG chunk index sync failed:', error.message);
@@ -134,8 +141,6 @@ const warmUpProductRagIndex = async () => {
 
     let synced = 0;
     for (const product of products) {
-      // Skip products whose chunks are already up to date so a restart does
-      // not re-embed the whole catalog and burn the embedding quota.
       if (await isProductIndexFresh(product)) continue;
       try {
         await syncProductToRag(product);
@@ -183,4 +188,8 @@ const startServer = async () => {
   }
 };
 
-startServer();
+if (!process.env.VERCEL) {
+  startServer();
+}
+
+module.exports = app;

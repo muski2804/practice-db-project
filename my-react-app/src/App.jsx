@@ -8,6 +8,7 @@ import {
 import { GoogleOAuthProvider } from '@react-oauth/google';
 import { loadStripe } from '@stripe/stripe-js';
 import { Elements } from '@stripe/react-stripe-js';
+import { SpeedInsights } from '@vercel/speed-insights/react';
 import CustomerChatWidget from './components/CustomerChatWidget.jsx';
 import RagChatWidget from './components/RagChatWidget.jsx';
 import Sidebar from './components/Sidebar.jsx';
@@ -261,6 +262,7 @@ function App() {
         theme="dark"
         style={{ zIndex: 99999 }}
       />
+      <SpeedInsights />
     </BrowserRouter>
   );
 

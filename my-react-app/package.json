@@ -14,6 +14,7 @@
     "@reduxjs/toolkit": "^2.14.0",
     "@stripe/react-stripe-js": "^7.1.0",
     "@stripe/stripe-js": "^10.4.0",
+    "@vercel/speed-insights": "^2.1.1",
     "axios": "^1.21.1",
     "cors": "^2.8.6",
     "google-auth-library": "^11.3.4",

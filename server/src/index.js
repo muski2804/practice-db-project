@@ -8,10 +8,15 @@ const cors = require('cors');
 const connectDB = require('./config/db');
 const Product = require('./models/productModel');
 const Chunk = require('./models/chunk');
+
 const {
   syncProductToRag,
   isProductIndexFresh,
 } = require('./services/productRagService');
+
+// ========================================
+// LOAD MIDDLEWARE / ROUTES
+// ========================================
 
 function loadMiddleware(modulePath, label, { optional = false } = {}) {
   try {
@@ -28,7 +33,7 @@ function loadMiddleware(modulePath, label, { optional = false } = {}) {
   } catch (err) {
     if (optional) {
       console.warn(
-        `[WARN] Optional route ${label} (${modulePath}) not loaded: ${err.message}`
+        `[WARN] Optional route ${label} not loaded: ${err.message}`
       );
 
       const fallbackRouter = express.Router();
@@ -46,7 +51,8 @@ function loadMiddleware(modulePath, label, { optional = false } = {}) {
   }
 }
 
-// Load routes
+// Import all routes
+
 const webhookRoutes = loadMiddleware(
   './routes/webhookRoutes',
   'webhookRoutes'
@@ -62,18 +68,40 @@ const productRoutes = loadMiddleware(
   'productRoutes'
 );
 
-const userRoutes = loadMiddleware('./routes/userRoutes', 'userRoutes');
-const taskRoutes = loadMiddleware('./routes/taskRoutes', 'taskRoutes');
-const authRoutes = loadMiddleware('./routes/authRoutes', 'authRoutes');
-const adminRoutes = loadMiddleware('./routes/adminRoutes', 'adminRoutes');
-const orderRoutes = loadMiddleware('./routes/orderRoutes', 'orderRoutes');
+const userRoutes = loadMiddleware(
+  './routes/userRoutes',
+  'userRoutes'
+);
+
+const taskRoutes = loadMiddleware(
+  './routes/taskRoutes',
+  'taskRoutes'
+);
+
+const authRoutes = loadMiddleware(
+  './routes/authRoutes',
+  'authRoutes'
+);
+
+const adminRoutes = loadMiddleware(
+  './routes/adminRoutes',
+  'adminRoutes'
+);
+
+const orderRoutes = loadMiddleware(
+  './routes/orderRoutes',
+  'orderRoutes'
+);
 
 const categoryRouter = loadMiddleware(
   './routes/categoryRoutes',
   'categoryRoutes'
 );
 
-const ragRoutes = loadMiddleware('./routes/ragRoutes', 'ragRoutes');
+const ragRoutes = loadMiddleware(
+  './routes/ragRoutes',
+  'ragRoutes'
+);
 
 const complaintRoutes = loadMiddleware(
   './routes/complaintRoutes',
@@ -81,58 +109,68 @@ const complaintRoutes = loadMiddleware(
   { optional: true }
 );
 
+// ========================================
+// EXPRESS APP
+// ========================================
+
 const app = express();
 
 // ========================================
 // CORS CONFIGURATION
 // ========================================
 
-// Read frontend URLs from Vercel environment variables.
+// Read frontend URLs from environment variables
+
 const envOrigins = [
   process.env.FRONTEND_URL,
   process.env.CLIENT_URL,
 ]
   .filter(Boolean)
   .flatMap((value) => value.split(','))
-  .map((origin) => origin.trim().replace(/\/$/, ''))
+  .map((origin) => origin.trim().replace(/\/+$/, ''))
   .filter(Boolean);
 
-// Allowed frontend domains.
+// Allowed frontend domains
+
 const allowedOrigins = new Set([
   'http://localhost:5173',
   'http://127.0.0.1:5173',
 
-  // Your current deployed frontend
-  'https://practice-db-project-my-react-kggn74rpm-mern-237f.vercel.app',
+  // Current deployed frontend
+  'https://practice-db-project-my-react-nv7gjesad-mern-237f.vercel.app',
 
-  // Previous frontend deployment
+  // Previous frontend deployments
+  'https://practice-db-project-my-react-kggn74rpm-mern-237f.vercel.app',
   'https://practice-db-project-my-react-app.vercel.app',
 
   ...envOrigins,
 ]);
 
-// Allow production and preview URLs belonging to this frontend project.
+// Allow preview deployments belonging to frontend project
+
 const vercelPreviewPattern =
-  /^https:\/\/practice-db-project-my-react(?:-[a-z0-9-]+)?\.vercel\.app$/i;
+  /^https:\/\/practice-db-project-my-react-[a-z0-9-]+\.vercel\.app$/i;
 
 const corsOptions = {
-  origin(origin, callback) {
-    // Requests without an Origin header (e.g. server-to-server)
+  origin: (origin, callback) => {
+    // Allow requests without Origin header
     if (!origin) {
       return callback(null, true);
     }
 
-    const normalizedOrigin = origin.replace(/\/$/, '');
+    const normalizedOrigin = origin.trim().replace(/\/+$/, '');
 
-    if (
+    const isAllowed =
       allowedOrigins.has(normalizedOrigin) ||
-      vercelPreviewPattern.test(normalizedOrigin)
-    ) {
-      console.log('[CORS ALLOWED]:', normalizedOrigin);
+      vercelPreviewPattern.test(normalizedOrigin);
+
+    if (isAllowed) {
+      console.log('[CORS SUCCESS] Allowed origin:', normalizedOrigin);
       return callback(null, true);
     }
 
-    console.warn('[CORS BLOCKED]:', normalizedOrigin);
+    console.error('[CORS ERROR] Blocked origin:', normalizedOrigin);
+
     return callback(null, false);
   },
 
@@ -155,18 +193,20 @@ const corsOptions = {
   optionsSuccessStatus: 204,
 };
 
-// IMPORTANT: CORS must be before all API routes.
+// Apply CORS before API routes
+
 app.use(cors(corsOptions));
 
-// Handle preflight requests.
+// Handle preflight OPTIONS requests
+
 app.options(/.*/, cors(corsOptions));
 
 // ========================================
-// WEBHOOKS
+// WEBHOOK ROUTES
 // ========================================
 
-// Webhooks must stay before express.json()
-// because Stripe needs the raw request body.
+// Keep Stripe webhook before express.json()
+
 app.use('/api/webhooks', webhookRoutes);
 
 // ========================================
@@ -174,7 +214,12 @@ app.use('/api/webhooks', webhookRoutes);
 // ========================================
 
 app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+
+app.use(
+  express.urlencoded({
+    extended: true,
+  })
+);
 
 // ========================================
 // STATIC UPLOADS
@@ -195,14 +240,23 @@ app.use(
 // ========================================
 
 app.use('/api/rag', ragRoutes);
+
 app.use('/api/users', userRoutes);
+
 app.use('/api/products', productRoutes);
+
 app.use('/api/tasks', taskRoutes);
+
 app.use('/api/auth', authRoutes);
+
 app.use('/api/admin', adminRoutes);
+
 app.use('/api/orders', orderRoutes);
+
 app.use('/api/categories', categoryRouter);
+
 app.use('/api/payments', paymentRoutes);
+
 app.use('/api/complaints', complaintRoutes);
 
 // ========================================
@@ -228,11 +282,11 @@ app.use((req, res) => {
 });
 
 // ========================================
-// CENTRALIZED ERROR HANDLER
+// ERROR HANDLER
 // ========================================
 
 app.use((err, req, res, next) => {
-  console.error(err);
+  console.error('[SERVER ERROR]:', err);
 
   res.status(err.status || 500).json({
     error: err.message || 'Internal server error',
@@ -251,7 +305,10 @@ const warmUpProductRagIndex = async () => {
   try {
     await Chunk.syncIndexes();
   } catch (error) {
-    console.error('RAG chunk index sync failed:', error.message);
+    console.error(
+      'RAG chunk index sync failed:',
+      error.message
+    );
   }
 
   try {
@@ -268,7 +325,7 @@ const warmUpProductRagIndex = async () => {
 
       try {
         await syncProductToRag(product);
-        synced += 1;
+        synced++;
       } catch (error) {
         console.error(
           `RAG sync failed for product ${product._id}:`,
@@ -282,6 +339,7 @@ const warmUpProductRagIndex = async () => {
         products.length - synced
       } already up to date`
     );
+
   } catch (error) {
     console.error(
       'RAG startup warm-up skipped/failed:',
@@ -323,11 +381,18 @@ const startServer = async () => {
       console.log('MongoDB: Connected');
       console.log('================================');
     });
+
   } catch (error) {
-    console.error('Failed to start server:', error.message);
+    console.error(
+      'Failed to start server:',
+      error.message
+    );
+
     process.exit(1);
   }
 };
+
+// Vercel handles server startup in deployment
 
 if (!process.env.VERCEL) {
   startServer();
